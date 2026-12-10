@@ -9,6 +9,11 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 const CARDS_URL: &str = "https://api.sorcerytcg.com/api/cards";
+/// Cardmarket's daily product list for Sorcery (game 25), public and without a key.
+const CARDMARKET_URL: &str =
+    "https://downloads.s3.cardmarket.com/productCatalog/productList/products_singles_25.json";
+/// Cardmarket's deck-list import into a wants list takes at most this many lines.
+const CARDMARKET_MAX_LINES: usize = 150;
 const DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 
 // ---------- definitions ----------
@@ -23,8 +28,9 @@ pub fn definitions() -> Value {
     };
     json!([
         tool("sync_cards",
-            "Download the official Sorcery card database (or import a local JSON file) into the local card table. Run once after setup and after new sets release.",
-            json!({"path": {"type": "string", "description": "Local JSON file to import instead of downloading"}}), &[]),
+            "Download the official Sorcery card database and Cardmarket's product names (or import local JSON files). Run once after setup and after new sets release.",
+            json!({"path": {"type": "string", "description": "Local card JSON to import instead of downloading. Skips Cardmarket unless cardmarket_path is given"},
+                   "cardmarket_path": {"type": "string", "description": "Local Cardmarket product list JSON to import instead of downloading"}}), &[]),
         tool("search_cards",
             "Search cards by name, rules text or keyword, with optional filters. One line per card plus rules text.",
             json!({"query": {"type": "string"},
@@ -82,6 +88,13 @@ pub fn definitions() -> Value {
                    "layers": strs("Layers to subtract; default all layers"),
                    "minus_lists": strs("Other lists whose cards also count as covered")}),
             &["name"]),
+        tool("cardmarket_wants",
+            "Export a list for a Cardmarket wants list: 'N Name' lines with Cardmarket's product names, split into blocks of at most 150 lines. By default exports only what is missing (same rules and arguments as deck_delta). Cards Cardmarket does not sell are listed separately.",
+            json!({"name": {"type": "string"},
+                   "missing_only": {"type": "boolean", "description": "Export only missing copies (default true); false exports the whole list"},
+                   "layers": strs("Layers to subtract; default all layers"),
+                   "minus_lists": strs("Other lists whose cards also count as covered")}),
+            &["name"]),
     ])
 }
 
@@ -107,6 +120,7 @@ pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
         "lists" => lists,
         "list_delete" => list_delete,
         "deck_delta" => deck_delta,
+        "cardmarket_wants" => cardmarket_wants,
         other => bail!("unknown tool '{other}'"),
     };
     db.conn.execute_batch("BEGIN")?;
@@ -274,20 +288,41 @@ fn sync_cards(db: &mut Db, args: &Value) -> Result<String> {
     if n == 0 {
         bail!("no cards found in {source}");
     }
-    Ok(format!("Imported {n} cards from {source}. Card database now has {} cards.", db.card_count()?))
+    let total = db.card_count()?;
+    let mut out = format!("Imported {n} cards from {source}. Card database now has {total} cards.\n");
+
+    let cardmarket = match opt_str(args, "cardmarket_path") {
+        Some(p) => read_json(p),
+        // A local card import usually means offline: don't reach for Cardmarket.
+        None if opt_str(args, "path").is_some() => return Ok(out),
+        None => download_json(CARDMARKET_URL).context("downloading Cardmarket product list"),
+    };
+    match cardmarket.and_then(|v| db.import_cardmarket(&v)) {
+        Ok((matched, products)) => writeln!(
+            out,
+            "Cardmarket names: {matched} of {total} cards are sold on Cardmarket ({products} products read)."
+        )?,
+        Err(e) => writeln!(out, "Cardmarket names not updated: {e:#}. cardmarket_wants will use the card names.")?,
+    }
+    Ok(out)
+}
+
+fn read_json(path: &str) -> Result<Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {path}"))
 }
 
 fn download_cards() -> Result<Value> {
+    download_json(CARDS_URL).context("downloading card database")
+}
+
+fn download_json(url: &str) -> Result<Value> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let mut resp = agent.get(CARDS_URL).call().context("downloading card database")?;
-    resp.body_mut()
-        .with_config()
-        .limit(DOWNLOAD_LIMIT)
-        .read_json::<Value>()
-        .context("reading card database response")
+    let mut resp = agent.get(url).call()?;
+    Ok(resp.body_mut().with_config().limit(DOWNLOAD_LIMIT).read_json::<Value>()?)
 }
 
 fn require_cards(db: &Db) -> Result<()> {
@@ -715,9 +750,8 @@ pub fn compute_delta(db: &Db, list_id: i64, layers: &[String], minus: &[(String,
     Ok(rows)
 }
 
-fn deck_delta(db: &Db, a: &Value) -> Result<String> {
-    let id = require_list(db, req_str(a, "name")?)?;
-    let (list_name, _, _) = db.list_meta(id)?;
+/// The `layers` and `minus_lists` arguments of deck_delta and cardmarket_wants.
+fn delta_args(db: &Db, a: &Value, id: i64) -> Result<(Vec<String>, Vec<(String, i64)>)> {
     let layers = match opt_strs(a, "layers")? {
         Some(l) => l.into_iter().map(|s| s.to_lowercase()).collect(),
         None => all_layers(db)?,
@@ -730,21 +764,34 @@ fn deck_delta(db: &Db, a: &Value) -> Result<String> {
         }
         minus.push((db.list_meta(mid)?.0, mid));
     }
-    let rows = compute_delta(db, id, &layers, &minus)?;
+    Ok((layers, minus))
+}
 
-    let need: i64 = rows.iter().map(|r| r.need).sum();
-    let missing: i64 = rows.iter().map(|r| r.missing).sum();
-    let missing_rows: Vec<&DeltaRow> = rows.iter().filter(|r| r.missing > 0).collect();
+/// "Layers subtracted: owned, promised. Lists subtracted: none."
+fn subtracted_text(layers: &[String], minus: &[(String, i64)]) -> String {
     let layer_text = if layers.is_empty() { "none".to_string() } else { layers.join(", ") };
     let minus_text = if minus.is_empty() {
         "none".to_string()
     } else {
         minus.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
     };
+    format!("Layers subtracted: {layer_text}. Lists subtracted: {minus_text}.")
+}
+
+fn deck_delta(db: &Db, a: &Value) -> Result<String> {
+    let id = require_list(db, req_str(a, "name")?)?;
+    let (list_name, _, _) = db.list_meta(id)?;
+    let (layers, minus) = delta_args(db, a, id)?;
+    let rows = compute_delta(db, id, &layers, &minus)?;
+
+    let need: i64 = rows.iter().map(|r| r.need).sum();
+    let missing: i64 = rows.iter().map(|r| r.missing).sum();
+    let missing_rows: Vec<&DeltaRow> = rows.iter().filter(|r| r.missing > 0).collect();
     let mut out = format!(
-        "Delta for '{list_name}': missing {missing} of {need} cards ({} of {} entries)\nLayers subtracted: {layer_text}. Lists subtracted: {minus_text}.\n",
+        "Delta for '{list_name}': missing {missing} of {need} cards ({} of {} entries)\n{}\n",
         missing_rows.len(),
-        rows.len()
+        rows.len(),
+        subtracted_text(&layers, &minus)
     );
     if missing_rows.is_empty() {
         out.push_str("\nNothing missing.\n");
@@ -762,6 +809,49 @@ fn deck_delta(db: &Db, a: &Value) -> Result<String> {
             let status = if r.missing == 0 { "complete".to_string() } else { format!("missing {}", r.missing) };
             writeln!(out, "{}: need {}; {}; {status}", r.name, r.need, parts.join(", "))?;
         }
+    }
+    Ok(out)
+}
+
+fn cardmarket_wants(db: &Db, a: &Value) -> Result<String> {
+    let id = require_list(db, req_str(a, "name")?)?;
+    let (list_name, _, _) = db.list_meta(id)?;
+    let missing_only = opt_bool(a, "missing_only")?.unwrap_or(true);
+    // With nothing subtracted, the delta is the whole list.
+    let (layers, minus) = if missing_only { delta_args(db, a, id)? } else { (vec![], vec![]) };
+    let rows = compute_delta(db, id, &layers, &minus)?;
+    let have_names = db.cardmarket_count()? > 0;
+
+    let mut lines = Vec::new();
+    let mut not_sold = Vec::new();
+    for r in rows.iter().filter(|r| r.missing > 0) {
+        match have_names.then(|| db.cardmarket_name(&r.name)).transpose()? {
+            Some(Some(cm)) => lines.push(format!("{} {cm}", r.missing)),
+            Some(None) => not_sold.push(format!("{} {}", r.missing, r.name)),
+            None => lines.push(format!("{} {}", r.missing, r.name)),
+        }
+    }
+    let copies: i64 = lines.iter().filter_map(|l| l.split_once(' ')?.0.parse::<i64>().ok()).sum();
+    let what = if missing_only { format!("missing cards. {}", subtracted_text(&layers, &minus)) } else { "whole list.".into() };
+    let mut out = format!("Cardmarket wants for '{list_name}', {what}\n");
+    if !have_names {
+        out.push_str("Note: Cardmarket names are not synced (run sync_cards), so card names are used as they are. Tokens may not match and cards Cardmarket doesn't sell are included.\n");
+    }
+    if lines.is_empty() {
+        out.push_str("\nNothing to export.\n");
+    } else {
+        let blocks: Vec<&[String]> = lines.chunks(CARDMARKET_MAX_LINES).collect();
+        writeln!(
+            out,
+            "{copies} copies in {} lines. Paste each block into a Cardmarket wants list (at most {CARDMARKET_MAX_LINES} lines per list).",
+            lines.len()
+        )?;
+        for (i, block) in blocks.iter().enumerate() {
+            writeln!(out, "\nList {} of {}:\n{}", i + 1, blocks.len(), block.join("\n"))?;
+        }
+    }
+    if !not_sold.is_empty() {
+        writeln!(out, "\nNot sold on Cardmarket (left out):\n{}", not_sold.join("\n"))?;
     }
     Ok(out)
 }
@@ -832,6 +922,53 @@ mod tests {
         assert!(out.contains("Maelström"), "{out}");
         let out = run(&mut db, "search_cards", json!({"query": "teleport an"}));
         assert!(out.contains("Blink"), "{out}");
+    }
+
+    fn cardmarket_products() -> Value {
+        json!({"products": [
+            {"idProduct": 3, "name": "Blink"},
+            {"idProduct": 1, "name": "Blink"},
+            {"idProduct": 2, "name": "Skeleton Token"},
+            {"idProduct": 4, "name": "Maelström"},
+            {"idProduct": 5, "name": "Zap&#33;"},
+            {"idProduct": 6, "name": "Not A Sorcery Card"}
+        ]})
+    }
+
+    #[test]
+    fn cardmarket_names_import() {
+        let mut db = db_with_cards();
+        assert_eq!(db.import_cardmarket(&cardmarket_products()).unwrap(), (4, 6));
+        assert_eq!(db.cardmarket_name("skeleton").unwrap().as_deref(), Some("Skeleton Token"));
+        assert_eq!(db.cardmarket_name("Zap!").unwrap().as_deref(), Some("Zap!"));
+        assert_eq!(db.cardmarket_name("Wyvern").unwrap(), None);
+    }
+
+    #[test]
+    fn cardmarket_wants_export() {
+        let mut db = db_with_cards();
+        db.import_cardmarket(&cardmarket_products()).unwrap();
+        run(&mut db, "list_import", json!({"name": "w", "text": "4 Blink\n2 Skeleton\n1 Wyvern\n3 Zap!", "kind": "want"}));
+        run(&mut db, "collection_add", json!({"cards": "1 Blink\n3 Zap!"}));
+
+        let out = run(&mut db, "cardmarket_wants", json!({"name": "w"}));
+        assert!(out.contains("5 copies in 2 lines"), "{out}");
+        assert!(out.contains("List 1 of 1:\n3 Blink\n2 Skeleton Token\n"), "{out}");
+        assert!(out.contains("Not sold on Cardmarket (left out):\n1 Wyvern"), "{out}");
+        assert!(!out.contains("Zap!\n"), "{out}");
+
+        let out = run(&mut db, "cardmarket_wants", json!({"name": "w", "missing_only": false}));
+        assert!(out.contains("List 1 of 1:\n4 Blink\n2 Skeleton Token\n3 Zap!"), "{out}");
+    }
+
+    #[test]
+    fn cardmarket_wants_splits_at_150_lines() {
+        let mut db = Db::memory().unwrap();
+        let text: String = (0..160).map(|i| format!("1 Card {i}\n")).collect();
+        run(&mut db, "list_import", json!({"name": "big", "text": text, "kind": "want"}));
+        let out = run(&mut db, "cardmarket_wants", json!({"name": "big"}));
+        assert!(out.contains("Cardmarket names are not synced"), "{out}");
+        assert!(out.contains("List 1 of 2:\n1 Card 0\n") && out.contains("1 Card 149\n\nList 2 of 2:\n1 Card 150\n"), "{out}");
     }
 
     #[test]

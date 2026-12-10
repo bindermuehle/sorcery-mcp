@@ -62,6 +62,42 @@ impl Card {
     }
 }
 
+/// Cardmarket's product names contain HTML entities such as `&#39;` and `&amp;`.
+fn unescape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(end) = rest.find(';').filter(|e| *e <= 8) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            e => e.strip_prefix('#').and_then(|n| n.parse::<u32>().ok()).and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Copies allowed in a constructed deck. A deck has one Avatar, whatever the API says its rarity is
 /// (most Avatars have none, Frost Mage and Lavamancer are Elite). Cards without rarity (tokens) have no limit.
 pub fn copy_limit(card_type: &str, rarity: &str) -> Option<i64> {
@@ -132,12 +168,67 @@ impl Db {
                 pos INTEGER NOT NULL,
                 PRIMARY KEY (list_id, section, card)
             );
+            -- Cardmarket's product name per card, e.g. 'Frog Token' for Frog. Cards missing here
+            -- are not sold on Cardmarket (e.g. the Frost Mage Vs. Lavamancer precon cards).
+            CREATE TABLE IF NOT EXISTS cardmarket (
+                card TEXT PRIMARY KEY COLLATE NOCASE,
+                name TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
     }
 
     // ---------- card database ----------
+
+    /// Replaces the Cardmarket names from Cardmarket's product list for Sorcery
+    /// (`{"products": [{"idProduct", "name", ...}]}`). Products are matched to cards by normalized
+    /// name, with a trailing " Token" ignored. Returns (cards matched, products read).
+    pub fn import_cardmarket(&mut self, json: &Value) -> Result<(usize, usize)> {
+        let mut products: Vec<(i64, String)> = json
+            .get("products")
+            .and_then(|v| v.as_array())
+            .context("Cardmarket data has no 'products' array")?
+            .iter()
+            .filter_map(|p| {
+                let name = unescape_html(p.get("name")?.as_str()?);
+                Some((p.get("idProduct").and_then(|v| v.as_i64()).unwrap_or(i64::MAX), name))
+            })
+            .collect();
+        // The oldest product wins when a card has several (e.g. a promo with its own product).
+        products.sort();
+        let cards: BTreeMap<String, String> = {
+            let mut stmt = self.conn.prepare("SELECT name FROM cards")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            names.map(|n| n.map(|n| (normalize(&n), n))).collect::<rusqlite::Result<_>>()?
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM cardmarket", [])?;
+        let mut matched = 0;
+        {
+            let mut stmt = tx.prepare("INSERT OR IGNORE INTO cardmarket (card, name) VALUES (?1, ?2)")?;
+            for (_, cm_name) in &products {
+                let key = normalize(cm_name);
+                let card = cards.get(&key).or_else(|| key.strip_suffix("token").and_then(|k| cards.get(k)));
+                if let Some(card) = card {
+                    matched += stmt.execute(params![card, cm_name])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((matched, products.len()))
+    }
+
+    pub fn cardmarket_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM cardmarket", [], |r| r.get(0))?)
+    }
+
+    pub fn cardmarket_name(&self, card: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT name FROM cardmarket WHERE card = ?1", [card], |r| r.get(0))
+            .optional()?)
+    }
 
     pub fn card_count(&self) -> Result<i64> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get(0))?)
