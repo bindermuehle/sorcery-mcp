@@ -22,3 +22,7 @@ Claude Desktop, in `~/Library/Application Support/Claude/claude_desktop_config.j
 Then ask Claude to run `sync_cards` once to download the card database.
 
 The database lives at `$SORCERY_DB`, else `~/Library/Application Support/sorcery-mcp/sorcery.db` on macOS.
+
+## License
+
+MIT, see `LICENSE`.
