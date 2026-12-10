@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::text::{distance, normalize};
+
 pub struct Db {
     pub conn: Connection,
 }
@@ -59,8 +61,12 @@ impl Card {
     }
 }
 
-/// Quantity rules by rarity in constructed play.
-pub fn copy_limit(rarity: &str) -> Option<i64> {
+/// Copies allowed in a constructed deck. A deck has one Avatar, whatever the API says its rarity is
+/// (most Avatars have none, Frost Mage and Lavamancer are Elite). Cards without rarity (tokens) have no limit.
+pub fn copy_limit(card_type: &str, rarity: &str) -> Option<i64> {
+    if card_type.eq_ignore_ascii_case("avatar") {
+        return Some(1);
+    }
     match rarity.to_lowercase().as_str() {
         "ordinary" => Some(4),
         "exceptional" => Some(3),
@@ -272,29 +278,42 @@ impl Db {
         if let Some(c) = self.get_card(typed)? {
             return Ok((c.name, true, vec![]));
         }
-        // Tolerate curly apostrophes and missing punctuation.
-        let simple = |s: &str| {
-            s.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_lowercase()
-        };
-        let want = simple(typed);
+        // Ignore case, accents and punctuation: "maelstrom" finds "Maelström".
+        let want = normalize(typed);
+        if want.is_empty() {
+            return Ok((typed.to_string(), false, vec![]));
+        }
         let mut stmt = self.conn.prepare("SELECT name FROM cards")?;
-        let names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        if let Some(n) = names.iter().find(|n| simple(n) == want) {
+        let names: Vec<(String, String)> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|n| n.map(|n| (normalize(&n), n)))
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some((_, n)) = names.iter().find(|(norm, _)| *norm == want) {
             return Ok((n.clone(), true, vec![]));
         }
-        let first = typed.split_whitespace().next().unwrap_or(typed).to_lowercase();
-        let sugg: Vec<String> = names
+        // Not found: suggest close names (typos first, then prefix and substring matches). Never auto-accept.
+        let limit = (want.len() / 5).clamp(1, 3);
+        let first = normalize(typed.split_whitespace().next().unwrap_or(typed));
+        let mut scored: Vec<(usize, &str)> = names
             .iter()
-            .filter(|n| {
-                let l = n.to_lowercase();
-                l.contains(&typed.to_lowercase()) || (first.len() >= 4 && l.contains(&first))
+            .filter_map(|(norm, name)| {
+                let d = distance(&want, norm, limit);
+                let score = if d <= limit {
+                    d
+                } else if want.len() >= 3 && norm.starts_with(&want) {
+                    limit + 1
+                } else if want.len() >= 3 && norm.contains(&want) {
+                    limit + 2
+                } else if first.len() >= 4 && norm.contains(&first) {
+                    limit + 3
+                } else {
+                    return None;
+                };
+                Some((score, name.as_str()))
             })
-            .take(5)
-            .cloned()
             .collect();
+        scored.sort();
+        let sugg = scored.into_iter().take(5).map(|(_, n)| n.to_string()).collect();
         Ok((typed.to_string(), false, sugg))
     }
 

@@ -6,7 +6,8 @@ The owner (Ben) never wants to use it directly: no CLI, no web UI. Every feature
 ## Status
 
 Done (`cargo test` passes):
-- `src/parse.rs`: parser for paste-style lists (`3 Cave-In`, `3x Cave-In`, `# Spellbook` headers, TCG Contender `SPELLBOOK (60)` headers).
+- `src/parse.rs`: parser for paste-style lists (`3 Cave-In`, `3x Cave-In`, `Cave-In x3`, `- 3 Cave-In`, `3 Cave-In (Beta)`, SorceryCard.io slug suffixes, `# Spellbook`, `SPELLBOOK (60)` and `Atlas: 30` headers).
+- `src/text.rs`: name normalization (case, accents, punctuation) and edit distance for suggestions. Typos are only suggested, never accepted.
 - `src/db.rs`: SQLite schema and data access for cards, holdings (layers) and lists.
 - `src/mcp.rs`: stdio JSON-RPC loop. `src/tools.rs`: tool definitions, handlers, delta logic, card sync.
 - Each tool call except `sync_cards` runs in one SQLite transaction; a failing tool rolls back.
@@ -45,7 +46,8 @@ Official card database: `GET https://api.sorcerytcg.com/api/cards` returns a JSO
 
 `Db::import_cards` already parses this tolerantly. The response is several MB; raise ureq's body limit (`body_mut().with_config().limit(...)`).
 
-Copy limits in constructed: Ordinary 4, Exceptional 3, Elite 2, Unique 1 (`db::copy_limit`).
+Copy limits in constructed: Ordinary 4, Exceptional 3, Elite 2, Unique 1, Avatar 1 whatever its rarity (most Avatars have none in the API), no limit for cards without rarity (tokens) (`db::copy_limit`). A deck has exactly one Avatar.
+One card name starts with a number (`13 Treasures of Britain`); `tools::resolve_entries` retries the count as part of the name.
 
 ### Holdings = the collection, in layers
 The collection is one table `holdings(card, layer, qty)`. A **layer** says how Ben has the card:

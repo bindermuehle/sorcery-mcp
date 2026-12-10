@@ -192,8 +192,15 @@ struct Unknown {
 fn resolve_entries(db: &Db, entries: Vec<Entry>) -> Result<(Vec<Entry>, Vec<Unknown>)> {
     let mut known: Vec<Entry> = Vec::new();
     let mut unknown = Vec::new();
-    for e in entries {
-        let (name, ok, suggestions) = db.resolve(&e.name)?;
+    for mut e in entries {
+        let (mut name, mut ok, suggestions) = db.resolve(&e.name)?;
+        if !ok {
+            // Names that start with a number: a bare "13 Treasures of Britain" parses as 13 copies.
+            let (full, full_ok, _) = db.resolve(&format!("{} {}", e.qty, e.name))?;
+            if full_ok {
+                (name, ok, e.qty) = (full, true, 1);
+            }
+        }
         if !ok {
             unknown.push(Unknown { typed: e.name, suggestions });
             continue;
@@ -315,9 +322,9 @@ fn get_card(db: &Db, a: &Value) -> Result<String> {
     match db.get_card(&name)? {
         Some(c) => {
             writeln!(out, "{}", c.describe())?;
-            match copy_limit(&c.rarity) {
+            match copy_limit(&c.card_type, &c.rarity) {
                 Some(l) => writeln!(out, "Copy limit: {l}")?,
-                None => writeln!(out, "Copy limit: unknown")?,
+                None => writeln!(out, "Copy limit: none (no rarity)")?,
             }
         }
         None => writeln!(out, "{name}: no card data (card database is empty; run sync_cards)")?,
@@ -489,11 +496,19 @@ fn limit_warnings(db: &Db, id: i64) -> Result<String> {
         .map(|(section, name, qty)| Entry { section, qty, name })
         .collect();
     let mut out = String::new();
+    let mut avatars = Vec::new();
     for (name, total) in merge_sections(&entries) {
         let Some(card) = db.get_card(&name)? else { continue };
-        if let Some(limit) = copy_limit(&card.rarity).filter(|l| total > *l) {
-            writeln!(out, "- {name}: {total} copies, {} limit is {limit}", card.rarity)?;
+        if card.card_type.eq_ignore_ascii_case("avatar") {
+            avatars.push(format!("{total} {name}"));
         }
+        if let Some(limit) = copy_limit(&card.card_type, &card.rarity).filter(|l| total > *l) {
+            let why = if card.card_type.eq_ignore_ascii_case("avatar") { "Avatar".to_string() } else { card.rarity.clone() };
+            writeln!(out, "- {name}: {total} copies, {why} limit is {limit}")?;
+        }
+    }
+    if avatars.len() > 1 {
+        writeln!(out, "- {} Avatars ({}); a deck has exactly one", avatars.len(), avatars.join(", "))?;
     }
     if !out.is_empty() {
         out.insert_str(0, "\nCopy-limit violations (all sections counted):\n");
@@ -773,7 +788,11 @@ mod tests {
              "printings": [{"set": {"name": "Beta"}}, {"set": {"name": "Alpha"}}, {"set": {"name": "Beta"}}]},
             {"name": "Wyvern", "engine": {"type": "Minion", "rarity": "Elite", "cost": 5, "attack": 4, "defense": 4, "fire": 2, "keywords": ["Airborne"], "rules": "Airborne"}},
             {"name": "Zap!", "engine": {"type": "Magic", "rarity": "Exceptional", "cost": 2, "air": 1, "rules": "Deal damage."}},
-            {"name": "Archimago", "engine": {"type": "Avatar", "rarity": "Unique", "rules": "Avatar."}}
+            {"name": "Archimago", "engine": {"type": "Avatar", "rules": "Avatar."}},
+            {"name": "Frost Mage", "engine": {"type": "Avatar", "rarity": "Elite", "rules": "Avatar."}},
+            {"name": "Maelström", "engine": {"type": "Magic", "rarity": "Elite", "water": 2, "rules": "Storm."}},
+            {"name": "13 Treasures of Britain", "engine": {"type": "Artifact", "rarity": "Unique", "rules": "Treasures."}},
+            {"name": "Skeleton", "engine": {"type": "Minion", "rules": "Token."}}
         ])
     }
 
@@ -786,12 +805,40 @@ mod tests {
     #[test]
     fn import_and_resolve() {
         let db = db_with_cards();
-        assert_eq!(db.card_count().unwrap(), 4);
+        assert_eq!(db.card_count().unwrap(), 8);
         assert_eq!(db.get_card("blink").unwrap().unwrap().sets, "Alpha, Beta");
         assert_eq!(db.resolve("zap").unwrap(), ("Zap!".into(), true, vec![]));
         let (_, ok, sugg) = db.resolve("Wyvern Hatchling").unwrap();
         assert!(!ok);
         assert_eq!(sugg, vec!["Wyvern".to_string()]);
+    }
+
+    #[test]
+    fn resolve_ignores_accents_and_suggests_typos() {
+        let db = db_with_cards();
+        assert_eq!(db.resolve("maelstrom").unwrap(), ("Maelström".into(), true, vec![]));
+        assert_eq!(db.resolve("Wyvren").unwrap(), ("Wyvren".into(), false, vec!["Wyvern".to_string()]));
+        let (_, ok, sugg) = db.resolve("Maelstro").unwrap();
+        assert!(!ok);
+        assert_eq!(sugg, vec!["Maelström".to_string()]);
+    }
+
+    #[test]
+    fn card_names_starting_with_a_number() {
+        let mut db = db_with_cards();
+        let out = run(&mut db, "collection_add", json!({"cards": "13 Treasures of Britain\n2 13 Treasures of Britain"}));
+        assert!(out.contains("+3 13 Treasures of Britain (now 3)"), "{out}");
+    }
+
+    #[test]
+    fn copy_limits_for_avatars_and_tokens() {
+        let mut db = db_with_cards();
+        assert!(run(&mut db, "get_card", json!({"name": "Frost Mage"})).contains("Copy limit: 1"));
+        assert!(run(&mut db, "get_card", json!({"name": "Archimago"})).contains("Copy limit: 1"));
+        assert!(run(&mut db, "get_card", json!({"name": "Skeleton"})).contains("Copy limit: none"));
+        let out = run(&mut db, "list_import", json!({"name": "d", "text": "# Avatar\n2 Frost Mage\n1 Archimago"}));
+        assert!(out.contains("Frost Mage: 2 copies, Avatar limit is 1"), "{out}");
+        assert!(out.contains("2 Avatars (2 Frost Mage, 1 Archimago); a deck has exactly one"), "{out}");
     }
 
     #[test]

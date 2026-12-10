@@ -4,6 +4,7 @@
 mod db;
 mod mcp;
 mod parse;
+mod text;
 mod tools;
 
 use std::path::PathBuf;
