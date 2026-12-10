@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -95,6 +96,13 @@ impl Db {
     }
 
     fn migrate(&self) -> Result<()> {
+        // norm(text) = text::normalize, so searches can ignore case, accents and punctuation.
+        self.conn.create_scalar_function(
+            "norm",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| normalize(&s))),
+        )?;
         self.conn.execute_batch(
             r#"
             PRAGMA foreign_keys = ON;
@@ -241,9 +249,18 @@ impl Db {
         let mut sql = format!("SELECT {} FROM cards WHERE 1=1", Self::CARD_COLS);
         let mut args: Vec<String> = Vec::new();
         if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
-            args.push(format!("%{}%", q.trim()));
+            // Compare normalized text so "maelstrom" finds "Maelström". The normalized query has only
+            // letters and digits, so it can't contain LIKE wildcards.
+            let nq = normalize(q);
+            let col = |c: &str| if nq.is_empty() { c.to_string() } else { format!("norm({c})") };
+            args.push(format!("%{}%", if nq.is_empty() { q.trim() } else { nq.as_str() }));
             let i = args.len();
-            sql.push_str(&format!(" AND (name LIKE ?{i} OR rules LIKE ?{i} OR keywords LIKE ?{i})"));
+            sql.push_str(&format!(
+                " AND ({} LIKE ?{i} OR {} LIKE ?{i} OR {} LIKE ?{i})",
+                col("name"),
+                col("rules"),
+                col("keywords")
+            ));
         }
         if let Some(t) = card_type.filter(|t| !t.is_empty()) {
             args.push(t.to_string());

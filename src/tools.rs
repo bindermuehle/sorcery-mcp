@@ -304,7 +304,7 @@ fn search_cards(db: &Db, a: &Value) -> Result<String> {
     if cards.is_empty() {
         return Ok("No cards match.".into());
     }
-    let mut out = format!("{} cards", cards.len());
+    let mut out = format!("{} card{}", cards.len(), if cards.len() == 1 { "" } else { "s" });
     if cards.len() as i64 == limit {
         out.push_str(" (limit reached; narrow the search or raise 'limit')");
     }
@@ -821,6 +821,17 @@ mod tests {
         let (_, ok, sugg) = db.resolve("Maelstro").unwrap();
         assert!(!ok);
         assert_eq!(sugg, vec!["Maelström".to_string()]);
+    }
+
+    #[test]
+    fn search_ignores_accents() {
+        let mut db = db_with_cards();
+        let out = run(&mut db, "search_cards", json!({"query": "maelstrom"}));
+        assert!(out.starts_with("1 card:") && out.contains("Maelström"), "{out}");
+        let out = run(&mut db, "search_cards", json!({"query": "MAELSTRÖM!"}));
+        assert!(out.contains("Maelström"), "{out}");
+        let out = run(&mut db, "search_cards", json!({"query": "teleport an"}));
+        assert!(out.contains("Blink"), "{out}");
     }
 
     #[test]
