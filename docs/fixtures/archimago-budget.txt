@@ -1,0 +1,53 @@
+# Avatar
+1 Archimago
+
+# Spellbook
+4 Common Sense
+4 Kettletop Leprechaun
+4 Research
+4 Gift of the Wolf
+3 Blink
+3 Cave-In
+3 Divine Healing
+3 Landmass
+3 Order of the White Wing
+3 Root Spider
+3 Magic Missiles
+2 Earthquake
+2 Pudge Butcher
+2 Arcane Barrage
+2 Bury
+2 Chaos Twister
+2 Craterize
+2 Lightning Bolt
+2 Paladins of Bazia
+2 Toolbox
+2 Chart
+1 Wyvern
+1 Border Militia
+1 Dispel
+
+# Atlas
+4 Valley
+4 Spire
+3 Fields of Phyxis
+3 Gnome Hollows
+3 Pebbled Paths
+3 Shallow Grave
+3 Fertile Earth
+2 Heirloom Lost
+2 Mountain Peaks
+2 Perilous Bridge
+1 Sinkhole
+
+# Collection
+1 Blink
+1 Boil
+1 Border Militia
+1 Bury
+1 Disenchant
+1 Dispel
+1 Grapple Shot
+1 Lightning Bolt
+1 Murder of Crows
+1 Zap!
