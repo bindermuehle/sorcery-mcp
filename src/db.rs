@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::text::{distance, normalize};
@@ -40,7 +40,8 @@ impl Card {
     }
 
     pub fn describe(&self) -> String {
-        let mut out = format!("{} — {} {}", self.name, self.rarity, self.card_type);
+        let kind = [self.rarity.as_str(), self.card_type.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        let mut out = format!("{} — {kind}", self.name);
         if let Some(c) = self.cost {
             out.push_str(&format!(" | cost {c}"));
         }
@@ -60,6 +61,35 @@ impl Card {
         }
         out
     }
+}
+
+/// Cardmarket expansion that holds the promo cards.
+const PROMO_EXPANSION: i64 = 6780;
+
+/// Cheapest Cardmarket price of a card in EUR, with the set it is that cheap in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CardPrice {
+    pub normal: Option<(f64, String)>,
+    pub foil: Option<(f64, String)>,
+}
+
+/// (idProduct, name, idExpansion) from a Cardmarket product list.
+fn cm_products(json: &Value) -> Result<Vec<(i64, String, i64)>> {
+    let mut out: Vec<(i64, String, i64)> = json
+        .get("products")
+        .and_then(|v| v.as_array())
+        .context("Cardmarket data has no 'products' array")?
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.get("idProduct")?.as_i64()?,
+                unescape_html(p.get("name")?.as_str()?),
+                p.get("idExpansion").and_then(|v| v.as_i64()).unwrap_or(0),
+            ))
+        })
+        .collect();
+    out.sort();
+    Ok(out)
 }
 
 /// Cardmarket's product names contain HTML entities such as `&#39;` and `&amp;`.
@@ -168,12 +198,21 @@ impl Db {
                 pos INTEGER NOT NULL,
                 PRIMARY KEY (list_id, section, card)
             );
-            -- Cardmarket's product name per card, e.g. 'Frog Token' for Frog. Cards missing here
-            -- are not sold on Cardmarket (e.g. the Frost Mage Vs. Lavamancer precon cards).
-            CREATE TABLE IF NOT EXISTS cardmarket (
-                card TEXT PRIMARY KEY COLLATE NOCASE,
-                name TEXT NOT NULL
+            -- Replaced by cm_products in 0.1; it only held data that sync_cards downloads again.
+            DROP TABLE IF EXISTS cardmarket;
+            -- Cardmarket products (one per card, set and art), e.g. 'Frog Token' for Frog. Cards
+            -- without a product are not sold on Cardmarket (the Frost Mage Vs. Lavamancer precon cards).
+            CREATE TABLE IF NOT EXISTS cm_products (
+                id INTEGER PRIMARY KEY,
+                card TEXT NOT NULL COLLATE NOCASE,
+                name TEXT NOT NULL,
+                expansion INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS cm_products_card ON cm_products(card);
+            CREATE TABLE IF NOT EXISTS cm_expansions (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            -- Price per product in EUR: trend, else 30-day average, else lowest offer. NULL = no price.
+            CREATE TABLE IF NOT EXISTS cm_prices (product INTEGER PRIMARY KEY, normal REAL, foil REAL);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             "#,
         )?;
         Ok(())
@@ -181,53 +220,142 @@ impl Db {
 
     // ---------- card database ----------
 
-    /// Replaces the Cardmarket names from Cardmarket's product list for Sorcery
-    /// (`{"products": [{"idProduct", "name", ...}]}`). Products are matched to cards by normalized
-    /// name, with a trailing " Token" ignored. Returns (cards matched, products read).
+    /// Replaces the Cardmarket products from Cardmarket's product list for Sorcery singles
+    /// (`{"products": [{"idProduct", "name", "idExpansion"}]}`). Products are matched to cards by
+    /// normalized name, with a trailing " Token" ignored; others are dropped.
+    /// Returns (cards matched, products read).
     pub fn import_cardmarket(&mut self, json: &Value) -> Result<(usize, usize)> {
-        let mut products: Vec<(i64, String)> = json
-            .get("products")
-            .and_then(|v| v.as_array())
-            .context("Cardmarket data has no 'products' array")?
-            .iter()
-            .filter_map(|p| {
-                let name = unescape_html(p.get("name")?.as_str()?);
-                Some((p.get("idProduct").and_then(|v| v.as_i64()).unwrap_or(i64::MAX), name))
-            })
-            .collect();
-        // The oldest product wins when a card has several (e.g. a promo with its own product).
-        products.sort();
+        let products = cm_products(json)?;
         let cards: BTreeMap<String, String> = {
             let mut stmt = self.conn.prepare("SELECT name FROM cards")?;
             let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
             names.map(|n| n.map(|n| (normalize(&n), n))).collect::<rusqlite::Result<_>>()?
         };
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM cardmarket", [])?;
-        let mut matched = 0;
+        tx.execute("DELETE FROM cm_products", [])?;
+        let mut matched = std::collections::BTreeSet::new();
         {
-            let mut stmt = tx.prepare("INSERT OR IGNORE INTO cardmarket (card, name) VALUES (?1, ?2)")?;
-            for (_, cm_name) in &products {
-                let key = normalize(cm_name);
+            let mut stmt = tx.prepare("INSERT INTO cm_products (id, card, name, expansion) VALUES (?1, ?2, ?3, ?4)")?;
+            for (id, name, expansion) in &products {
+                let key = normalize(name);
                 let card = cards.get(&key).or_else(|| key.strip_suffix("token").and_then(|k| cards.get(k)));
                 if let Some(card) = card {
-                    matched += stmt.execute(params![card, cm_name])?;
+                    stmt.execute(params![id, card, name, expansion])?;
+                    matched.insert(card.to_lowercase());
                 }
             }
         }
         tx.commit()?;
-        Ok((matched, products.len()))
+        Ok((matched.len(), products.len()))
     }
 
+    /// Names Cardmarket's expansions from its non-singles product list ("Beta Booster" -> Beta).
+    pub fn import_cm_expansions(&mut self, json: &Value) -> Result<usize> {
+        let mut names: BTreeMap<i64, String> = BTreeMap::new();
+        // The promo expansion has no booster or deck to take a name from.
+        names.insert(PROMO_EXPANSION, "Promo".into());
+        for (_, name, expansion) in cm_products(json)? {
+            let end = [":", " Booster", " Box", " Preconstructed", " Draft Kit"]
+                .iter()
+                .filter_map(|m| name.find(m))
+                .min()
+                .unwrap_or(name.len());
+            let set = name[..end].trim().trim_matches('"').trim();
+            if !set.is_empty() {
+                names.entry(expansion).or_insert_with(|| set.to_string());
+            }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM cm_expansions", [])?;
+        for (id, name) in &names {
+            tx.execute("INSERT INTO cm_expansions (id, name) VALUES (?1, ?2)", params![id, name])?;
+        }
+        tx.commit()?;
+        Ok(names.len())
+    }
+
+    /// Replaces the prices from Cardmarket's price guide (`{"createdAt", "priceGuides": [...]}`).
+    /// Returns (products with a price, the guide's date).
+    pub fn import_cm_prices(&mut self, json: &Value) -> Result<(usize, String)> {
+        let guides = json
+            .get("priceGuides")
+            .and_then(|v| v.as_array())
+            .context("Cardmarket price guide has no 'priceGuides' array")?;
+        let date = json.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").chars().take(10).collect::<String>();
+        // 0 means "no value" in Cardmarket's data.
+        let price = |g: &Value, keys: [&str; 3]| {
+            keys.iter().filter_map(|k| g.get(*k).and_then(|v| v.as_f64())).find(|p| *p > 0.0)
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM cm_prices", [])?;
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare("INSERT OR REPLACE INTO cm_prices (product, normal, foil) VALUES (?1, ?2, ?3)")?;
+            for g in guides {
+                let Some(id) = g.get("idProduct").and_then(|v| v.as_i64()) else { continue };
+                let normal = price(g, ["trend", "avg30", "low"]);
+                let foil = price(g, ["trend-foil", "avg30-foil", "low-foil"]);
+                if normal.is_some() || foil.is_some() {
+                    stmt.execute(params![id, normal, foil])?;
+                    n += 1;
+                }
+            }
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('prices_date', ?1)", [&date])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('prices_fetched', ?1)", [now.to_string()])?;
+        tx.commit()?;
+        Ok((n, date))
+    }
+
+    /// Cards with at least one Cardmarket product.
     pub fn cardmarket_count(&self) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM cardmarket", [], |r| r.get(0))?)
+        Ok(self.conn.query_row("SELECT COUNT(DISTINCT card) FROM cm_products", [], |r| r.get(0))?)
     }
 
+    /// Cardmarket's name for a card, from its oldest product.
     pub fn cardmarket_name(&self, card: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT name FROM cardmarket WHERE card = ?1", [card], |r| r.get(0))
+            .query_row("SELECT name FROM cm_products WHERE card = ?1 ORDER BY id LIMIT 1", [card], |r| r.get(0))
             .optional()?)
+    }
+
+    /// (price guide date, unix seconds when it was fetched), if prices were synced.
+    pub fn prices_date(&self) -> Result<Option<(String, u64)>> {
+        let get = |k: &str| -> Result<Option<String>> {
+            Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional()?)
+        };
+        Ok(match (get("prices_date")?, get("prices_fetched")?) {
+            (Some(d), Some(f)) => Some((d, f.parse().unwrap_or(0))),
+            _ => None,
+        })
+    }
+
+    /// Cheapest price per card over all its Cardmarket products, keyed by lowercase card name.
+    /// Cards on Cardmarket without any price are included with both prices None.
+    pub fn prices(&self) -> Result<HashMap<String, CardPrice>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.card, COALESCE(e.name, 'expansion ' || p.expansion), pr.normal, pr.foil
+             FROM cm_products p
+             LEFT JOIN cm_prices pr ON pr.product = p.id
+             LEFT JOIN cm_expansions e ON e.id = p.expansion",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<f64>>(3)?))
+        })?;
+        let mut out: HashMap<String, CardPrice> = HashMap::new();
+        for row in rows {
+            let (card, set, normal, foil) = row?;
+            let e = out.entry(card.to_lowercase()).or_default();
+            if let Some(p) = normal.filter(|p| e.normal.as_ref().is_none_or(|(b, _)| p < b)) {
+                e.normal = Some((p, set.clone()));
+            }
+            if let Some(p) = foil.filter(|p| e.foil.as_ref().is_none_or(|(b, _)| p < b)) {
+                e.foil = Some((p, set));
+            }
+        }
+        Ok(out)
     }
 
     pub fn card_count(&self) -> Result<i64> {

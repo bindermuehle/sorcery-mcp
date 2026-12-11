@@ -46,7 +46,9 @@ Official card database: `GET https://api.sorcerytcg.com/api/cards` returns a JSO
 
 `Db::import_cards` already parses this tolerantly. The response is several MB; raise ureq's body limit (`body_mut().with_config().limit(...)`).
 
-Cardmarket: `sync_cards` also downloads `https://downloads.s3.cardmarket.com/productCatalog/productList/products_singles_25.json` (public, daily) into table `cardmarket`, matched by normalized name with a trailing " Token" ignored. Tokens are named "Frog Token" etc. there. The Frost Mage Vs. Lavamancer precon cards (69, including Chart and Research) are not sold on Cardmarket.
+Cardmarket (public daily files under `https://downloads.s3.cardmarket.com/productCatalog/`, game 25): `products_singles_25.json` goes into `cm_products` (one product per card, set and art), matched by normalized name with a trailing " Token" ignored. `products_nonsingles_25.json` names the expansions ("Beta Booster" -> Beta; 6780 is Promo). `price_guide_25.json` goes into `cm_prices`.
+
+Prices: EUR, trend, else 30-day average, else lowest offer (0 means no value). A card's price is its cheapest product over all sets, because holdings don't record the set: right for shopping, too low for old-set copies. `deck_delta`, `cardmarket_wants`, `collection_value` and `list_value` say when prices are over 7 days old. Tokens are named "Frog Token" etc. there. The Frost Mage Vs. Lavamancer precon cards (69, including Chart and Research) are not sold on Cardmarket.
 
 Copy limits in constructed: Ordinary 4, Exceptional 3, Elite 2, Unique 1, Avatar 1 whatever its rarity (most Avatars have none in the API), no limit for cards without rarity (tokens) (`db::copy_limit`). A deck has exactly one Avatar.
 One card name starts with a number (`13 Treasures of Britain`); `tools::resolve_entries` retries the count as part of the name.
@@ -76,18 +78,21 @@ All card-name inputs go through `Db::resolve`: case-insensitive exact match, the
 
 | Tool | Arguments | Behaviour |
 |---|---|---|
-| `sync_cards` | `path?`, `cardmarket_path?` | Download the card DB and Cardmarket's product names (or import local JSON files); report how many cards |
+| `sync_cards` | `path?`, `cardmarket_path?` | Download the card DB, then do what `sync_prices` does (or import local JSON files, without prices); report how many cards |
+| `sync_prices` | | Download Cardmarket's product list, set names and price guide |
 | `search_cards` | `query?`, `type?`, `element?`, `rarity?`, `limit?` | Name/rules/keyword search; one line per card plus rules |
-| `get_card` | `name` | Full card text, threshold, rarity, copy limit, sets, and Ben's holdings of it per layer |
+| `get_card` | `name` | Full card text, threshold, rarity, copy limit, sets, cheapest price (normal and foil), and Ben's holdings of it per layer |
 | `collection_add` | `cards` (paste list), `layer` (default `owned`) | Add; report resulting quantities and unknown names |
 | `collection_remove` | `cards`, `layer` | Remove up to the given quantities |
 | `collection_set` | `name`, `qty`, `layer` | Set exact quantity (0 deletes) |
 | `collection_move` | `from`, `to`, `cards?` | Move quantities between layers; without `cards`, move the whole layer (e.g. order arrived) |
+| `collection_value` | `layer?` (default `owned`), `min_price?`, `limit?` | Value of a layer, most valuable cards first; `min_price` for the sell binder |
 | `collection_list` | `layer?`, `query?` | List holdings; with no args also a per-layer summary |
 | `list_import` | `name`, `text`, `kind?` (default `deck`), `replace?` (default true), `note?` | Create or replace a list from paste text; warn about copy-limit violations |
 | `list_add` / `list_remove` | `name`, `cards`, `section?` | Edit a list |
 | `list_show` | `name` | Export in paste format with `# Section` headers |
 | `lists` | `kind?` | All lists with kind and card count |
+| `list_value` | `name` | Value of a whole list |
 | `list_delete` | `name` | Delete a list |
 | `deck_delta` | `name`, `layers?`, `minus_lists?` | See Delta |
 | `cardmarket_wants` | `name`, `missing_only?` (default true), `layers?`, `minus_lists?` | The delta (or whole list) as `N Name` lines with Cardmarket's names, in blocks of at most 150 lines; cards Cardmarket doesn't sell listed separately |

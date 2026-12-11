@@ -150,7 +150,7 @@ mod tests {
         let mut s = server();
         let r = call(&mut s, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 19);
         for t in tools {
             assert!(t["name"].is_string() && t["description"].is_string());
             assert_eq!(t["inputSchema"]["type"], "object");

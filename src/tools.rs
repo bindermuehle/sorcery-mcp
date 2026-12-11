@@ -1,6 +1,6 @@
 //! MCP tool definitions and handlers. Output is plain text for Claude to read.
 
-use crate::db::{copy_limit, Db};
+use crate::db::{copy_limit, CardPrice, Db};
 use crate::parse::{parse_list, Entry, DEFAULT_SECTION};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -12,6 +12,12 @@ const CARDS_URL: &str = "https://api.sorcerytcg.com/api/cards";
 /// Cardmarket's daily product list for Sorcery (game 25), public and without a key.
 const CARDMARKET_URL: &str =
     "https://downloads.s3.cardmarket.com/productCatalog/productList/products_singles_25.json";
+const CARDMARKET_NONSINGLES_URL: &str =
+    "https://downloads.s3.cardmarket.com/productCatalog/productList/products_nonsingles_25.json";
+const CARDMARKET_PRICES_URL: &str =
+    "https://downloads.s3.cardmarket.com/productCatalog/priceGuide/price_guide_25.json";
+/// Prices older than this get a note to run sync_prices.
+const PRICES_STALE_DAYS: u64 = 7;
 /// Cardmarket's deck-list import into a wants list takes at most this many lines.
 const CARDMARKET_MAX_LINES: usize = 150;
 const DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
@@ -31,6 +37,9 @@ pub fn definitions() -> Value {
             "Download the official Sorcery card database and Cardmarket's product names (or import local JSON files). Run once after setup and after new sets release.",
             json!({"path": {"type": "string", "description": "Local card JSON to import instead of downloading. Skips Cardmarket unless cardmarket_path is given"},
                    "cardmarket_path": {"type": "string", "description": "Local Cardmarket product list JSON to import instead of downloading"}}), &[]),
+        tool("sync_prices",
+            "Download current Cardmarket prices (EUR, updated daily) and product names. sync_cards does this too.",
+            json!({}), &[]),
         tool("search_cards",
             "Search cards by name, rules text or keyword, with optional filters. One line per card plus rules text.",
             json!({"query": {"type": "string"},
@@ -39,7 +48,7 @@ pub fn definitions() -> Value {
                    "rarity": {"type": "string", "description": "Ordinary, Exceptional, Elite or Unique"},
                    "limit": {"type": "integer", "description": "Max results, default 20"}}), &[]),
         tool("get_card",
-            "Full card text, threshold, rarity, copy limit, sets, and how many copies the user has in each collection layer.",
+            "Full card text, threshold, rarity, copy limit, sets, cheapest Cardmarket price (normal and foil), and how many copies the user has in each collection layer.",
             json!({"name": {"type": "string"}}), &["name"]),
         tool("collection_add",
             "Add cards to a collection layer. Layers: owned (physical copies), ordered (bought, not arrived), promised (promised by someone), or any other name.",
@@ -54,6 +63,11 @@ pub fn definitions() -> Value {
         tool("collection_move",
             "Move cards between layers, e.g. from 'ordered' to 'owned' when an order arrives. Without 'cards', moves the whole layer.",
             json!({"from": layer("Source layer"), "to": layer("Target layer"), "cards": cards}), &["from", "to"]),
+        tool("collection_value",
+            "Value of a collection layer at Cardmarket prices (EUR, cheapest set per card), most valuable cards first. With min_price, only cards worth at least that much each, e.g. to fill a sell binder.",
+            json!({"layer": layer("Layer, default 'owned'"),
+                   "min_price": {"type": "number", "description": "Only cards worth at least this many EUR each"},
+                   "limit": {"type": "integer", "description": "Max cards listed, default 50 (totals always cover all)"}}), &[]),
         tool("collection_list",
             "List holdings, grouped by layer. With no arguments, also a per-layer summary.",
             json!({"layer": layer("Only this layer"), "query": {"type": "string", "description": "Card name substring"}}), &[]),
@@ -79,11 +93,14 @@ pub fn definitions() -> Value {
         tool("lists",
             "All lists with kind and card count.",
             json!({"kind": {"type": "string", "description": "Only lists of this kind"}}), &[]),
+        tool("list_value",
+            "Value of a whole list at Cardmarket prices (EUR, cheapest set per card), most valuable cards first. For the cost of only the missing cards use deck_delta.",
+            json!({"name": {"type": "string"}}), &["name"]),
         tool("list_delete",
             "Delete a list.",
             json!({"name": {"type": "string"}}), &["name"]),
         tool("deck_delta",
-            "What is still missing for a list: list quantity (all sections summed) minus holdings in the chosen layers, minus other lists. Returns a paste-ready missing list and which layer covers how many.",
+            "What is still missing for a list: list quantity (all sections summed) minus holdings in the chosen layers, minus other lists. Returns a paste-ready missing list, what the missing cards cost on Cardmarket, and which layer covers how many.",
             json!({"name": {"type": "string"},
                    "layers": strs("Layers to subtract; default all layers"),
                    "minus_lists": strs("Other lists whose cards also count as covered")}),
@@ -101,9 +118,11 @@ pub fn definitions() -> Value {
 // ---------- dispatch ----------
 
 pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
-    if name == "sync_cards" {
-        // import_cards runs its own transaction.
-        return sync_cards(db, args);
+    // The sync tools run their own transactions.
+    match name {
+        "sync_cards" => return sync_cards(db, args),
+        "sync_prices" => return sync_cardmarket(db),
+        _ => {}
     }
     let handler: fn(&Db, &Value) -> Result<String> = match name {
         "search_cards" => search_cards,
@@ -113,6 +132,8 @@ pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
         "collection_set" => collection_set,
         "collection_move" => collection_move,
         "collection_list" => collection_list,
+        "collection_value" => collection_value,
+        "list_value" => list_value,
         "list_import" => list_import,
         "list_add" => list_add,
         "list_remove" => list_remove,
@@ -291,19 +312,38 @@ fn sync_cards(db: &mut Db, args: &Value) -> Result<String> {
     let total = db.card_count()?;
     let mut out = format!("Imported {n} cards from {source}. Card database now has {total} cards.\n");
 
-    let cardmarket = match opt_str(args, "cardmarket_path") {
-        Some(p) => read_json(p),
+    match opt_str(args, "cardmarket_path") {
+        Some(p) => {
+            let (matched, products) = db.import_cardmarket(&read_json(p)?)?;
+            writeln!(out, "Cardmarket: {matched} of {total} cards are sold on Cardmarket ({products} products read). No prices imported.")?;
+        }
         // A local card import usually means offline: don't reach for Cardmarket.
-        None if opt_str(args, "path").is_some() => return Ok(out),
-        None => download_json(CARDMARKET_URL).context("downloading Cardmarket product list"),
-    };
-    match cardmarket.and_then(|v| db.import_cardmarket(&v)) {
-        Ok((matched, products)) => writeln!(
-            out,
-            "Cardmarket names: {matched} of {total} cards are sold on Cardmarket ({products} products read)."
-        )?,
-        Err(e) => writeln!(out, "Cardmarket names not updated: {e:#}. cardmarket_wants will use the card names.")?,
+        None if opt_str(args, "path").is_some() => {}
+        None => match sync_cardmarket(db) {
+            Ok(t) => out.push_str(&t),
+            Err(e) => writeln!(out, "Cardmarket names and prices not updated: {e:#}")?,
+        },
     }
+    Ok(out)
+}
+
+/// Downloads Cardmarket's product list, expansion names and price guide.
+fn sync_cardmarket(db: &mut Db) -> Result<String> {
+    let total = db.card_count()?;
+    if total == 0 {
+        bail!("card database is empty; run sync_cards first");
+    }
+    let singles = download_json(CARDMARKET_URL).context("downloading Cardmarket product list")?;
+    let (matched, products) = db.import_cardmarket(&singles)?;
+    let mut out = format!("Cardmarket: {matched} of {total} cards are sold on Cardmarket ({products} products read).\n");
+    // Set names only label prices; carry on without them.
+    match download_json(CARDMARKET_NONSINGLES_URL).and_then(|v| db.import_cm_expansions(&v)) {
+        Ok(_) => {}
+        Err(e) => writeln!(out, "Set names not updated: {e:#}")?,
+    }
+    let guide = download_json(CARDMARKET_PRICES_URL).context("downloading Cardmarket price guide")?;
+    let (priced, date) = db.import_cm_prices(&guide)?;
+    writeln!(out, "Prices: {priced} products priced, Cardmarket price guide of {date}.")?;
     Ok(out)
 }
 
@@ -350,6 +390,56 @@ fn search_cards(db: &Db, a: &Value) -> Result<String> {
     Ok(out)
 }
 
+// ---------- prices ----------
+
+fn eur(x: f64) -> String {
+    format!("{x:.2} EUR")
+}
+
+/// One line saying where prices come from, or that there are none.
+fn price_note(db: &Db) -> Result<Option<String>> {
+    let Some((date, fetched)) = db.prices_date()? else { return Ok(None) };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut note = format!("Prices: Cardmarket trend in EUR from {date}, cheapest set per card.");
+    if now.saturating_sub(fetched) > PRICES_STALE_DAYS * 86_400 {
+        note.push_str(" Over a week old; run sync_prices for current prices.");
+    }
+    Ok(Some(note))
+}
+
+const NO_PRICES: &str = "No prices yet: run sync_prices.";
+
+struct Valued {
+    name: String,
+    qty: i64,
+    unit: f64,
+    set: String,
+}
+
+/// Values cards at their cheapest normal price. Returns (total, priced cards by unit price
+/// descending, names without a price).
+fn valuate(prices: &HashMap<String, CardPrice>, items: &[(String, i64)]) -> (f64, Vec<Valued>, Vec<String>) {
+    let mut priced = Vec::new();
+    let mut unpriced = Vec::new();
+    for (name, qty) in items {
+        match prices.get(&name.to_lowercase()).and_then(|p| p.normal.clone()) {
+            Some((unit, set)) => priced.push(Valued { name: name.clone(), qty: *qty, unit, set }),
+            None => unpriced.push(name.clone()),
+        }
+    }
+    priced.sort_by(|a, b| b.unit.total_cmp(&a.unit).then(a.name.cmp(&b.name)));
+    let total = priced.iter().map(|v| v.unit * v.qty as f64).sum();
+    (total, priced, unpriced)
+}
+
+fn valued_line(v: &Valued) -> String {
+    if v.qty == 1 {
+        format!("1 {}: {} ({})", v.name, eur(v.unit), v.set)
+    } else {
+        format!("{} {}: {} each ({}), {}", v.qty, v.name, eur(v.unit), v.set, eur(v.unit * v.qty as f64))
+    }
+}
+
 fn get_card(db: &Db, a: &Value) -> Result<String> {
     let typed = req_str(a, "name")?;
     let name = resolve_one(db, typed)?;
@@ -363,6 +453,18 @@ fn get_card(db: &Db, a: &Value) -> Result<String> {
             }
         }
         None => writeln!(out, "{name}: no card data (card database is empty; run sync_cards)")?,
+    }
+    if db.prices_date()?.is_some() {
+        match db.prices().unwrap_or_default().get(&name.to_lowercase()) {
+            None => writeln!(out, "Price: not sold on Cardmarket")?,
+            Some(p) => {
+                let part = |p: &Option<(f64, String)>| match p {
+                    Some((x, set)) => format!("{} ({set})", eur(*x)),
+                    None => "no price".into(),
+                };
+                writeln!(out, "Price: {}, foil {}", part(&p.normal), part(&p.foil))?;
+            }
+        }
     }
     let holdings = db.holdings_of(&name)?;
     if holdings.is_empty() {
@@ -800,6 +902,8 @@ fn deck_delta(db: &Db, a: &Value) -> Result<String> {
         for r in &missing_rows {
             writeln!(out, "{} {}", r.missing, r.name)?;
         }
+        let items: Vec<(String, i64)> = missing_rows.iter().map(|r| (r.name.clone(), r.missing)).collect();
+        out.push_str(&cost_section(db, &items, 5)?);
     }
     let covered: Vec<&DeltaRow> = rows.iter().filter(|r| !r.covered.is_empty()).collect();
     if !covered.is_empty() {
@@ -853,7 +957,82 @@ fn cardmarket_wants(db: &Db, a: &Value) -> Result<String> {
     if !not_sold.is_empty() {
         writeln!(out, "\nNot sold on Cardmarket (left out):\n{}", not_sold.join("\n"))?;
     }
+    let items: Vec<(String, i64)> = rows.iter().filter(|r| r.missing > 0).map(|r| (r.name.clone(), r.missing)).collect();
+    if !items.is_empty() {
+        out.push_str(&cost_section(db, &items, 0)?);
+    }
     Ok(out)
+}
+
+/// "Cost: ..." with the `top` most expensive cards. Empty when prices were never synced.
+fn cost_section(db: &Db, items: &[(String, i64)], top: usize) -> Result<String> {
+    let Some(note) = price_note(db)? else { return Ok(String::new()) };
+    let (total, priced, unpriced) = valuate(&db.prices()?, items);
+    let mut out = format!("\nCost: {} for the priced cards. {note}\n", eur(total));
+    if top > 0 && !priced.is_empty() {
+        out.push_str("Most expensive:\n");
+        for v in priced.iter().take(top) {
+            writeln!(out, "{}", valued_line(v))?;
+        }
+    }
+    if !unpriced.is_empty() {
+        writeln!(out, "No price (not on Cardmarket or no sales): {}", unpriced.join(", "))?;
+    }
+    Ok(out)
+}
+
+/// Lists valued cards and totals; shared by collection_value and list_value.
+fn value_report(db: &Db, title: &str, items: &[(String, i64)], min_price: f64, limit: usize) -> Result<String> {
+    let Some(note) = price_note(db)? else { bail!("{NO_PRICES}") };
+    let (total, priced, unpriced) = valuate(&db.prices()?, items);
+    let copies: i64 = items.iter().map(|(_, q)| q).sum();
+    let mut out = format!("{title}: {} for {copies} copies. {note}\n", eur(total));
+    out.push_str("Copies from older sets (Alpha especially) are usually worth more than this.\n");
+    let shown: Vec<&Valued> = priced.iter().filter(|v| v.unit >= min_price).collect();
+    if min_price > 0.0 {
+        let sum: f64 = shown.iter().map(|v| v.unit * v.qty as f64).sum();
+        let n: i64 = shown.iter().map(|v| v.qty).sum();
+        let cards = if shown.len() == 1 { "card" } else { "cards" };
+        writeln!(out, "Worth at least {} each: {} {cards}, {n} copies, {}.", eur(min_price), shown.len(), eur(sum))?;
+    }
+    out.push('\n');
+    for v in shown.iter().take(limit) {
+        writeln!(out, "{}", valued_line(v))?;
+    }
+    if shown.len() > limit {
+        writeln!(out, "... {} more cards (raise 'limit' to see them)", shown.len() - limit)?;
+    }
+    if !unpriced.is_empty() {
+        writeln!(out, "\nNo price (not on Cardmarket or no sales): {}", unpriced.join(", "))?;
+    }
+    Ok(out)
+}
+
+fn collection_value(db: &Db, a: &Value) -> Result<String> {
+    let layer = layer_arg(a, "layer", Some("owned"))?;
+    let min_price = match a.get("min_price") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            .ok_or_else(|| anyhow!("'min_price' must be a number"))?,
+    };
+    let limit = opt_int(a, "limit")?.unwrap_or(50).max(1) as usize;
+    let items: Vec<(String, i64)> = db.holdings_list(Some(&layer), None)?.into_iter().map(|(c, _, q)| (c, q)).collect();
+    if items.is_empty() {
+        return Ok(format!("Layer '{layer}' is empty."));
+    }
+    value_report(db, &format!("Value of {layer}"), &items, min_price, limit)
+}
+
+fn list_value(db: &Db, a: &Value) -> Result<String> {
+    let id = require_list(db, req_str(a, "name")?)?;
+    let (name, _, _) = db.list_meta(id)?;
+    let items: Vec<(String, i64)> = compute_delta(db, id, &[], &[])?.into_iter().map(|r| (r.name, r.need)).collect();
+    if items.is_empty() {
+        return Ok(format!("List '{name}' is empty."));
+    }
+    value_report(db, &format!("Value of list '{name}'"), &items, 0.0, usize::MAX)
 }
 
 // ---------- tests ----------
@@ -926,13 +1105,106 @@ mod tests {
 
     fn cardmarket_products() -> Value {
         json!({"products": [
-            {"idProduct": 3, "name": "Blink"},
-            {"idProduct": 1, "name": "Blink"},
-            {"idProduct": 2, "name": "Skeleton Token"},
-            {"idProduct": 4, "name": "Maelström"},
-            {"idProduct": 5, "name": "Zap&#33;"},
-            {"idProduct": 6, "name": "Not A Sorcery Card"}
+            {"idProduct": 3, "name": "Blink", "idExpansion": 2},
+            {"idProduct": 1, "name": "Blink", "idExpansion": 1},
+            {"idProduct": 2, "name": "Skeleton Token", "idExpansion": 6780},
+            {"idProduct": 4, "name": "Maelström", "idExpansion": 2},
+            {"idProduct": 5, "name": "Zap&#33;", "idExpansion": 2},
+            {"idProduct": 6, "name": "Not A Sorcery Card", "idExpansion": 2}
         ]})
+    }
+
+    /// Cards, Cardmarket products, set names and prices, as after a full sync.
+    fn db_with_prices() -> Db {
+        let mut db = db_with_cards();
+        db.import_cardmarket(&cardmarket_products()).unwrap();
+        db.import_cm_expansions(&json!({"products": [
+            {"idProduct": 10, "name": "Beta Booster", "idExpansion": 2},
+            {"idProduct": 11, "name": "Alpha: \"\"Air\"\" Deck", "idExpansion": 1},
+            {"idProduct": 12, "name": "Alpha Booster Box", "idExpansion": 1}
+        ]}))
+        .unwrap();
+        let (n, date) = db
+            .import_cm_prices(&json!({"createdAt": "2026-12-11T02:42:41+0100", "priceGuides": [
+                {"idProduct": 1, "trend": null, "avg30": null, "low": 0.5, "trend-foil": 0, "low-foil": 105},
+                {"idProduct": 3, "trend": 0.16, "avg30": 0.2, "low": 0.02, "trend-foil": 17.93},
+                {"idProduct": 4, "trend": 2.5},
+                {"idProduct": 5, "trend": 0, "avg30": 0, "low": 0.3},
+                {"idProduct": 6, "trend": 9.0},
+                {"idProduct": 99, "trend": 0}
+            ]}))
+            .unwrap();
+        assert_eq!((n, date.as_str()), (5, "2026-12-11"));
+        db
+    }
+
+    #[test]
+    fn cheapest_price_per_card() {
+        let db = db_with_prices();
+        let p = db.prices().unwrap();
+        let blink = &p["blink"];
+        assert_eq!(blink.normal, Some((0.16, "Beta".to_string())));
+        assert_eq!(blink.foil, Some((17.93, "Beta".to_string())));
+        assert_eq!(p["zap!"].normal, Some((0.3, "Beta".to_string())));
+        // On Cardmarket, but no price.
+        assert_eq!(p["skeleton"], CardPrice::default());
+        assert!(!p.contains_key("wyvern"));
+    }
+
+    #[test]
+    fn get_card_shows_price() {
+        let mut db = db_with_prices();
+        let out = run(&mut db, "get_card", json!({"name": "blink"}));
+        assert!(out.contains("Price: 0.16 EUR (Beta), foil 17.93 EUR (Beta)"), "{out}");
+        let out = run(&mut db, "get_card", json!({"name": "Wyvern"}));
+        assert!(out.contains("Price: not sold on Cardmarket"), "{out}");
+        // No price line at all before prices were synced.
+        let mut plain = db_with_cards();
+        assert!(!run(&mut plain, "get_card", json!({"name": "blink"})).contains("Price"));
+    }
+
+    #[test]
+    fn collection_and_list_value() {
+        let mut db = db_with_prices();
+        run(&mut db, "collection_add", json!({"cards": "3 Blink\n2 Maelström\n1 Skeleton"}));
+        let out = run(&mut db, "collection_value", json!({}));
+        assert!(out.starts_with("Value of owned: 5.48 EUR for 6 copies. Prices: Cardmarket trend in EUR from 2026-12-11"), "{out}");
+        assert!(out.contains("\n2 Maelström: 2.50 EUR each (Beta), 5.00 EUR\n3 Blink: 0.16 EUR each (Beta), 0.48 EUR\n"), "{out}");
+        assert!(out.contains("No price (not on Cardmarket or no sales): Skeleton"), "{out}");
+        assert!(!out.contains("Over a week old"), "{out}");
+
+        let out = run(&mut db, "collection_value", json!({"min_price": 1}));
+        assert!(out.contains("Worth at least 1.00 EUR each: 1 card, 2 copies, 5.00 EUR."), "{out}");
+        assert!(!out.contains("Blink:"), "{out}");
+
+        run(&mut db, "list_import", json!({"name": "d", "text": "# Spellbook\n3 Blink\n# Collection\n1 Blink\n1 Zap!"}));
+        let out = run(&mut db, "list_value", json!({"name": "d"}));
+        assert!(out.starts_with("Value of list 'd': 0.94 EUR for 5 copies."), "{out}");
+
+        db.conn.execute("UPDATE meta SET value = '0' WHERE key = 'prices_fetched'", []).unwrap();
+        assert!(run(&mut db, "list_value", json!({"name": "d"})).contains("Over a week old; run sync_prices"));
+    }
+
+    #[test]
+    fn delta_and_export_show_cost() {
+        let mut db = db_with_prices();
+        run(&mut db, "list_import", json!({"name": "w", "text": "4 Blink\n2 Maelström\n1 Wyvern", "kind": "want"}));
+        let out = run(&mut db, "deck_delta", json!({"name": "w"}));
+        assert!(out.contains("\nCost: 5.64 EUR for the priced cards."), "{out}");
+        assert!(out.contains("Most expensive:\n2 Maelström: 2.50 EUR each (Beta), 5.00 EUR\n4 Blink:"), "{out}");
+        assert!(out.contains("No price (not on Cardmarket or no sales): Wyvern"), "{out}");
+        let out = run(&mut db, "cardmarket_wants", json!({"name": "w"}));
+        assert!(out.contains("Cost: 5.64 EUR") && !out.contains("Most expensive"), "{out}");
+    }
+
+    #[test]
+    fn value_tools_need_prices() {
+        let mut db = db_with_cards();
+        run(&mut db, "collection_add", json!({"cards": "1 Blink"}));
+        let err = call(&mut db, "collection_value", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("run sync_prices"), "{err}");
+        run(&mut db, "list_import", json!({"name": "w", "text": "1 Blink"}));
+        assert!(!run(&mut db, "deck_delta", json!({"name": "w"})).contains("Cost:"));
     }
 
     #[test]
