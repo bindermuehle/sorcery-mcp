@@ -3,7 +3,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::text::{distance, normalize};
 
@@ -143,18 +143,34 @@ pub fn copy_limit(card_type: &str, rarity: &str) -> Option<i64> {
     }
 }
 
+/// `$SORCERY_DB`, else `<data dir>/sorcery-mcp/sorcery.db`
+/// (`~/Library/Application Support/sorcery-mcp/sorcery.db` on macOS).
+pub fn default_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("SORCERY_DB") {
+        return PathBuf::from(p);
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("sorcery-mcp")
+        .join("sorcery.db")
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // The MCP server and the entry app write to the same file: WAL lets one read while the
+        // other writes, and the busy timeout makes a writer wait for the other instead of failing.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let db = Db { conn };
         db.migrate()?;
         Ok(db)
     }
 
-    #[cfg(test)]
+    /// An empty in-memory database, for tests.
     pub fn memory() -> Result<Self> {
         let db = Db { conn: Connection::open_in_memory()? };
         db.migrate()?;
@@ -356,6 +372,12 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    pub fn card_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM cards ORDER BY name")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn card_count(&self) -> Result<i64> {

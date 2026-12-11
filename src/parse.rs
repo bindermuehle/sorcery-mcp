@@ -92,7 +92,7 @@ fn is_x(s: &str) -> bool {
 }
 
 /// "3 Cave-In" / "3x Cave-In" / "3 x Cave-In" / "Cave-In x3" / "Cave-In" -> (qty, name)
-fn split_qty(line: &str) -> (i64, String) {
+pub fn split_qty(line: &str) -> (i64, String) {
     let mut parts = line.splitn(2, char::is_whitespace);
     let first = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();

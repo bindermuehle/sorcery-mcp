@@ -23,6 +23,17 @@ Then ask Claude to run `sync_cards` once to download the card database.
 
 The database lives at `$SORCERY_DB`, else `~/Library/Application Support/sorcery-mcp/sorcery.db` on macOS.
 
+## Entering cards fast
+
+`sorcery-entry` is a terminal app for typing in new cards, e.g. after opening a box. It writes to the same database as the MCP server, so Claude sees the cards at once.
+
+```
+cargo build --release
+~/code/sorcery-mcp/target/release/sorcery-entry
+```
+
+Type part of a name (`app wiz`, `aw`, `pudge`), pick with ↑ ↓, press Enter. `3 app wiz` or `app wiz x3` sets the quantity. Tab switches the layer (owned, ordered, promised, …), Ctrl+D removes, Ctrl+Z undoes, `?` shows all keys. The card database must be synced first (ask Claude to run `sync_cards`).
+
 ## License
 
 MIT, see `LICENSE`.

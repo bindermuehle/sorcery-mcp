@@ -144,7 +144,9 @@ pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
         "cardmarket_wants" => cardmarket_wants,
         other => bail!("unknown tool '{other}'"),
     };
-    db.conn.execute_batch("BEGIN")?;
+    // IMMEDIATE takes the write lock up front. A deferred transaction that reads first and then
+    // writes fails at once if the entry app wrote in between, without waiting.
+    db.conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = handler(db, args);
     if result.is_ok() {
         db.conn.execute_batch("COMMIT")?;
@@ -798,7 +800,7 @@ pub struct DeltaRow {
 }
 
 /// All layers in use: owned, ordered, promised first, then the rest alphabetically.
-fn all_layers(db: &Db) -> Result<Vec<String>> {
+pub fn all_layers(db: &Db) -> Result<Vec<String>> {
     let mut layers: Vec<String> = db.layer_summary()?.into_iter().map(|(l, _, _)| l.to_lowercase()).collect();
     layers.dedup();
     let rank = |l: &str| ["owned", "ordered", "promised"].iter().position(|x| *x == l).unwrap_or(3);
@@ -1241,6 +1243,33 @@ mod tests {
         let out = run(&mut db, "cardmarket_wants", json!({"name": "big"}));
         assert!(out.contains("Cardmarket names are not synced"), "{out}");
         assert!(out.contains("List 1 of 2:\n1 Card 0\n") && out.contains("1 Card 149\n\nList 2 of 2:\n1 Card 150\n"), "{out}");
+    }
+
+    #[test]
+    fn two_connections_write_the_same_file() {
+        // The MCP server and the entry app each hold a connection to one database file.
+        let dir = std::env::temp_dir().join(format!("sorcery-mcp-wal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.db");
+        let mut server = Db::open(&path).unwrap();
+        let entry = Db::open(&path).unwrap();
+        let mode: String = entry.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+
+        // The entry app holds the write lock for a moment; the server's tool call waits for it.
+        let writer = std::thread::spawn(move || {
+            entry.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            entry.holdings_add("Blink", "owned", 1).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            entry.conn.execute_batch("COMMIT").unwrap();
+            entry
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        run(&mut server, "collection_add", json!({"cards": "2 Blink"}));
+        let entry = writer.join().unwrap();
+        assert_eq!(entry.holding("Blink", "owned").unwrap(), 3);
+        drop((server, entry));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

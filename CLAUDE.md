@@ -1,7 +1,7 @@
 # sorcery-mcp — handover
 
 Local collection manager for the trading card game **Sorcery: Contested Realm**, used **only through Claude** as an MCP server.
-The owner (Ben) never wants to use it directly: no CLI, no web UI. Every feature is an MCP tool that Claude calls.
+The owner (Ben) uses it through Claude: every feature is an MCP tool. The one exception is `sorcery-entry`, a terminal app for typing in new cards fast. No web UI.
 
 ## Status
 
@@ -9,7 +9,10 @@ Done (`cargo test` passes):
 - `src/parse.rs`: parser for paste-style lists (`3 Cave-In`, `3x Cave-In`, `Cave-In x3`, `- 3 Cave-In`, `3 Cave-In (Beta)`, SorceryCard.io slug suffixes, `# Spellbook`, `SPELLBOOK (60)` and `Atlas: 30` headers).
 - `src/text.rs`: name normalization (case, accents, punctuation) and edit distance for suggestions. Typos are only suggested, never accepted.
 - `src/db.rs`: SQLite schema and data access for cards, holdings (layers) and lists.
+- `src/lib.rs` holds all modules; `src/main.rs` is the MCP server (`sorcery-mcp`), `src/bin/sorcery-entry.rs` the terminal entry app (ratatui).
 - `src/mcp.rs`: stdio JSON-RPC loop. `src/tools.rs`: tool definitions, handlers, delta logic, card sync.
+- `src/search.rs`: as-you-type search for the entry app (word starts, initials, substrings, typos).
+- Both programs open the same SQLite file: WAL mode plus a 5 s busy timeout, and tool calls use `BEGIN IMMEDIATE`, so neither fails when the other is writing.
 - Each tool call except `sync_cards` runs in one SQLite transaction; a failing tool rolls back.
 - Tests: unit tests in each module; `tests/stdio.rs` spawns the binary and checks `deck_delta` against the fixtures.
 - Card sync tested against the live API (1169 cards on 2026-12-10).
