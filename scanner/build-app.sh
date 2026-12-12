@@ -15,6 +15,15 @@ app="Sorcery Scanner.app"
 rm -rf "./$app"
 mkdir -p "./$app/Contents/MacOS"
 cp "$binary" "./$app/Contents/MacOS/sorcery-scan"
+# The icon, made from icon/icon-1024.png in the sizes macOS wants.
+iconset="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$iconset"
+for px in 16 32 128 256 512; do
+    sips -z $px $px icon/icon-1024.png --out "$iconset/icon_${px}x${px}.png" >/dev/null
+    sips -z $((px * 2)) $((px * 2)) icon/icon-1024.png --out "$iconset/icon_${px}x${px}@2x.png" >/dev/null
+done
+mkdir -p "./$app/Contents/Resources"
+iconutil -c icns "$iconset" -o "./$app/Contents/Resources/AppIcon.icns"
 # The fingerprint index: recognition needs only this, not the reference images.
 mkdir -p "./$app/Contents/Resources"
 cp index/fingerprints.json index/fingerprints.bin "./$app/Contents/Resources/"
@@ -25,6 +34,7 @@ cat > "./$app/Contents/Info.plist" <<PLIST
 <dict>
     <key>CFBundleExecutable</key><string>sorcery-scan</string>
     <key>CFBundleIdentifier</key><string>local.sorcery-mcp.scanner</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>Sorcery Scanner</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.2.0</string>

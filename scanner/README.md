@@ -78,9 +78,14 @@ Install on your own iPhone (a free Apple ID is enough; the app then runs for 7 d
 4. Connect the iPhone by cable once and allow developer mode: Settings → Privacy & Security → Developer Mode (it appears after the first connection), then restart the phone.
 5. Choose the iPhone as run destination and press Run (⌘R). The first time, trust the developer on the phone: Settings → General → VPN & Device Management.
 
-In the app, tap "Collection file" once and pick `iCloud Drive → Sorcery → sorcery-collection.db`. The app reads it again every time you open it; the top bar shows how old it is. Without network it uses the last copy.
+In the app, tap "Sorcery folder" once and choose `iCloud Drive → Sorcery` (the folder, not the file inside: the app also writes to it). The app reads the collection again every time you open it; the top bar shows how old it is. Without network it uses the last copy.
 
 The last recognised card stays on screen after you take it away. If the app is unsure, tap the right one of its three guesses.
+
+Every recognised card also goes on a list ("Scanned" in the top bar), with what the collection says about it. The same card counts again only after it was out of view for a moment; − and + fix counts. From the list:
+
+- **Share** or **Copy** gives `N Name` lines.
+- **Add to collection…** sends the cards to the Mac, for a layer you choose (owned, ordered, …), optionally only the cards you need (ones you don't have, or that a deck still misses). On the Mac, ask Claude to import your phone scans: sorcery-mcp's `import_phone_scans` adds them. The sent cards leave the phone's list.
 
 ## How it recognises cards
 
@@ -90,6 +95,10 @@ The last recognised card stays on screen after you take it away. If the app is u
 4. If it is still unsure, nothing is added; it shows its three best guesses.
 
 On 2000 synthetic test photos: 84–87% recognised, 0 wrong, the rest unsure. Real photos have glare, sleeves and print differences, so expect somewhat less.
+
+## Icon
+
+`icon/draw.swift` draws the icon of both apps (`swift icon/draw.swift icon/icon-1024.png`); `build-app.sh` makes the Mac icon from it, the iPhone app has a copy in its asset catalog.
 
 ## Command line
 

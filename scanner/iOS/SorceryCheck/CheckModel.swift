@@ -3,6 +3,7 @@
 import AVFoundation
 import CoreImage
 import SwiftUI
+import UIKit
 
 final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var quad: Quad?
@@ -16,6 +17,12 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var hasCollection = false
     @Published var problem: String?
     @Published var choosingFile = false
+    /// Every card recognized, to share or copy as "N Name" lines.
+    @Published var list = ScanList.load()
+    @Published var showingList = false
+    /// The Sorcery folder was chosen (not only the collection file): cards can be sent to the Mac.
+    @Published var canSend = false
+    @Published var layers = ["owned", "ordered", "promised"]
 
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "frames")
@@ -26,6 +33,9 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     // A new card replaces the shown one once two frames in a row agree.
     private var streakCard: String?
     private var streak = 0
+    /// When a recognized card goes on the list: as on the Mac, the same card again only after
+    /// it was out of view for a moment.
+    private var autoAdder = AutoAdder()
 
     private static let bookmarkKey = "collectionBookmark"
 
@@ -44,12 +54,14 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         #if DEBUG
         // For screenshots in the simulator, which has no camera: -showCard "Blink"
         if let card = UserDefaults.standard.string(forKey: "showCard") { show(card) }
+        if UserDefaults.standard.bool(forKey: "showList") { showingList = true }
         #endif
     }
 
     // MARK: - collection
 
-    /// The file picked in the Files dialog: remember it, then load it.
+    /// The folder (or, as in the first version, the collection file) picked in the Files dialog:
+    /// remember it, then load it.
     func useFile(_ url: URL) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -69,21 +81,25 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         defer { openLocalCopy() }
         guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return }
         var stale = false
-        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-            problem = "Choose the collection file again."
+        guard let chosen = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            problem = "Choose the Sorcery folder again."
             return
         }
+        let url = chosen
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         if stale, let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
             UserDefaults.standard.set(fresh, forKey: Self.bookmarkKey)
         }
-        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        canSend = url.hasDirectoryPath
+        // The Sorcery folder holds the collection copy; the first version bookmarked the file itself.
+        let file = canSend ? url.appendingPathComponent("sorcery-collection.db") : url
+        try? FileManager.default.startDownloadingUbiquitousItem(at: file)
         // Close the open copy before replacing the file under it.
         store = nil
         var coordinationError: NSError?
         var copyError: Error?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+        NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { readable in
             do {
                 try FileManager.default.createDirectory(at: dataDirectory(), withIntermediateDirectories: true)
                 let tmp = localCopy.appendingPathExtension("tmp")
@@ -110,8 +126,10 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         hasCollection = false
         guard FileManager.default.fileExists(atPath: localCopy.path) else { return }
         do {
-            store = try Store(path: localCopy, readOnly: true)
+            let store = try Store(path: localCopy, readOnly: true)
+            self.store = store
             hasCollection = true
+            layers = (try? store.layers()) ?? layers
             collectionDate = (try? localCopy.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         } catch {
             problem = "The collection file can't be read: \(error)"
@@ -123,6 +141,80 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     func show(_ card: String) {
         shownCard = card
         status = try? store?.status(card)
+    }
+
+    /// A guess tapped when the scanner was unsure: that's the card.
+    func pick(_ card: String) {
+        autoAdder.added(card)
+        addToList(card)
+        show(card)
+    }
+
+    func status(for card: String) -> CardStatus? {
+        try? store?.status(card)
+    }
+
+    private func addToList(_ card: String) {
+        list.change(card, by: 1)
+        list.save()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func adjust(_ card: String, by delta: Int) {
+        list.change(card, by: delta)
+        list.save()
+    }
+
+    func remove(_ card: String) {
+        list.remove(card)
+        list.save()
+    }
+
+    func clearList() {
+        list = ScanList()
+        list.save()
+    }
+
+    /// Cards the collection doesn't have, or that a deck or list still misses copies of.
+    func isNeeded(_ card: String) -> Bool {
+        guard let s = status(for: card) else { return true }
+        switch s.verdict {
+        case .none, .needed: return true
+        case .have, .playset: return false
+        }
+    }
+
+    /// Writes the cards to Sorcery/Inbox for sorcery-mcp's import_phone_scans, then takes them off
+    /// the list. Returns a message for the screen.
+    func send(_ cards: [ScannedCard], layer: String) -> String {
+        guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return "Choose the Sorcery folder first." }
+        var stale = false
+        guard let folder = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+              folder.hasDirectoryPath
+        else { return "Choose the Sorcery folder (not only the file) once, so the app may write to it." }
+        let access = folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
+            .replacingOccurrences(of: ":", with: "")
+        let file = folder.appendingPathComponent("Inbox").appendingPathComponent("phone-\(stamp).txt")
+        var text = "// Sorcery Check, \(Date().formatted())\n// layer: \(layer)\n"
+        text += cards.map { "\($0.qty) \($0.card)" }.joined(separator: "\n") + "\n"
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: file, options: .forReplacing, error: &coordinationError) { target in
+            do {
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try text.write(to: target, atomically: true, encoding: .utf8)
+            } catch {
+                writeError = error
+            }
+        }
+        if let e = coordinationError ?? writeError { return "Not sent: \(e.localizedDescription)" }
+        for c in cards { list.remove(c.card) }
+        list.save()
+        let total = cards.reduce(0) { $0 + $1.qty }
+        return "Sent \(total) cards for \(layer). On the Mac, ask Claude to import your phone scans."
     }
 
     // MARK: - camera
@@ -167,9 +259,16 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     private func handle(_ r: Recognition) {
+        // Every frame counts for the list rule, frames without a card too.
+        let toAdd = autoAdder.observe(card: r.card, cardInView: r.quad != nil, at: Date())
         quad = r.quad
         guard r.quad != nil || r.card != nil else { return }
         recognition = r
+        if let card = toAdd {
+            addToList(card)
+            show(card)
+            return
+        }
         guard let card = r.card else { return }
         if card == streakCard { streak += 1 } else { streakCard = card; streak = 1 }
         if streak >= 2 && card != shownCard { show(card) }

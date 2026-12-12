@@ -7,14 +7,6 @@ import AVFoundation
 import CoreImage
 import SwiftUI
 
-struct ScannedCard: Identifiable {
-    var id: String { card }
-    let card: String
-    var qty: Int
-}
-
-/// The scan list is saved after every change, so quitting or a crash doesn't lose it.
-private var scanListURL: URL { dataDirectory().appendingPathComponent("scan-list.txt") }
 
 final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var devices: [AVCaptureDevice] = []
@@ -24,7 +16,8 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     @Published var layers: [String] = ["owned"]
     @Published var layer = "owned"
     @Published var autoAdd = true
-    @Published var scanned: [ScannedCard] = []
+    @Published var list = ScanList()
+    var scanned: [ScannedCard] { list.entries }
     /// The last thing that happened, e.g. "+1 Blink".
     @Published var status = ""
     @Published var confirmClear = false
@@ -34,10 +27,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
     var hasLibrary: Bool { store != nil }
 
-    var total: Int { scanned.reduce(0) { $0 + $1.qty } }
+    var total: Int { list.total }
 
     /// "N Name" lines in scan order: pastes into Claude, sorcery-entry's lists or deck sites.
-    var listText: String { scanned.map { "\($0.qty) \($0.card)" }.joined(separator: "\n") }
+    var listText: String { list.text }
 
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "frames")
@@ -70,18 +63,8 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     }
 
     private func loadList() {
-        guard let text = try? String(contentsOf: scanListURL, encoding: .utf8) else { return }
-        for line in text.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 1)
-            if parts.count == 2, let n = Int(parts[0]), n > 0 {
-                scanned.append(ScannedCard(card: String(parts[1]), qty: n))
-            }
-        }
-        if !scanned.isEmpty { status = "Restored the list from last time: \(total) cards" }
-    }
-
-    private func saveList() {
-        try? (listText + "\n").write(to: scanListURL, atomically: true, encoding: .utf8)
+        list = ScanList.load()
+        if !list.isEmpty { status = "Restored the list from last time: \(total) cards" }
     }
 
     func refreshDevices() {
@@ -161,9 +144,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         NSSound(named: "Tink")?.play()
     }
 
-    func qty(_ card: String) -> Int {
-        scanned.first { $0.card == card }?.qty ?? 0
-    }
+    func qty(_ card: String) -> Int { list.qty(card) }
 
     /// A change made by hand: kept for undo.
     func adjust(_ card: String, by delta: Int) {
@@ -181,13 +162,8 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     }
 
     private func change(_ card: String, by delta: Int) {
-        if let i = scanned.firstIndex(where: { $0.card == card }) {
-            scanned[i].qty += delta
-            if scanned[i].qty <= 0 { scanned.remove(at: i) }
-        } else if delta > 0 {
-            scanned.append(ScannedCard(card: card, qty: delta))
-        }
-        saveList()
+        list.change(card, by: delta)
+        list.save()
     }
 
     /// Space: add the recognized card, or the best guess when unsure.
@@ -232,10 +208,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     }
 
     func clear() {
-        scanned = []
+        list = ScanList()
         undoStack = []
         lastCard = nil
-        saveList()
+        list.save()
     }
 }
 

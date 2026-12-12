@@ -101,6 +101,7 @@ All card-name inputs go through `Db::resolve`: case-insensitive exact match, the
 | `list_value` | `name` | Value of a whole list |
 | `list_delete` | `name` | Delete a list |
 | `deck_delta` | `name`, `layers?`, `minus_lists?` | See Delta |
+| `import_phone_scans` | `layer?` | Add the lists the iPhone app sent (`Sorcery/Inbox/*.txt`, "N Name" lines, `// layer: x`) and move them to `Inbox/Imported` after the commit |
 | `cardmarket_wants` | `name`, `missing_only?` (default true), `layers?`, `minus_lists?` | The delta (or whole list) as `N Name` lines with Cardmarket's names, in blocks of at most 150 lines; cards Cardmarket doesn't sell listed separately |
 
 ## Test data

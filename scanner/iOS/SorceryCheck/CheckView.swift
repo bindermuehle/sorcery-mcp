@@ -70,9 +70,10 @@ struct CheckView: View {
             // Back in the app: the Mac may have changed the collection meanwhile.
             if p == .active { model.reloadCollection() }
         }
-        .fileImporter(isPresented: $model.choosingFile, allowedContentTypes: [.item]) { result in
+        .fileImporter(isPresented: $model.choosingFile, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { model.useFile(url) }
         }
+        .sheet(isPresented: $model.showingList) { ScannedListView(model: model) }
     }
 
     var topBar: some View {
@@ -83,7 +84,8 @@ struct CheckView: View {
                 Text("No collection yet").font(.caption)
             }
             Spacer()
-            Button("Collection file") { model.choosingFile = true }.font(.caption)
+            Button("Scanned (\(model.list.total))") { model.showingList = true }.font(.caption)
+            Button("Sorcery folder") { model.choosingFile = true }.font(.caption)
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -99,7 +101,7 @@ struct CheckView: View {
                 Text("Not sure. Tap the right card:").font(.caption).foregroundStyle(.orange)
                 HStack {
                     ForEach(Array(r.candidates.prefix(3).enumerated()), id: \.offset) { _, c in
-                        Button(c.card) { model.show(c.card) }.buttonStyle(.bordered).font(.caption).lineLimit(1)
+                        Button(c.card) { model.pick(c.card) }.buttonStyle(.bordered).font(.caption).lineLimit(1)
                     }
                 }
             }
@@ -108,7 +110,7 @@ struct CheckView: View {
                 if let s = model.status {
                     statusLines(s)
                 } else if !model.hasCollection {
-                    Text("Choose the collection file (iCloud Drive → Sorcery → sorcery-collection.db) to see what you have.")
+                    Text("Tap \"Sorcery folder\" and choose iCloud Drive → Sorcery to see what you have.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             } else {
@@ -142,6 +144,113 @@ struct CheckView: View {
         case .playset: return .green
         case .have: return .primary
         case .none: return .red
+        }
+    }
+}
+
+/// The scanned cards: counts, what the collection says about each, and ways to get the list out.
+struct ScannedListView: View {
+    @ObservedObject var model: CheckModel
+    @Environment(\.dismiss) var dismiss
+    @State private var confirmClear = false
+    @State private var copied = false
+    @State private var sending = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.list.isEmpty {
+                    Text("Cards you scan appear here.").foregroundStyle(.secondary)
+                }
+                // Newest first.
+                ForEach(model.list.entries.reversed()) { e in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(e.qty)  \(e.card)")
+                            if let s = model.status(for: e.card) {
+                                Text(s.headline).font(.caption).foregroundStyle(color(s.verdict))
+                            }
+                        }
+                        Spacer()
+                        Button("−") { model.adjust(e.card, by: -1) }.buttonStyle(.borderless)
+                        Button("+") { model.adjust(e.card, by: 1) }.buttonStyle(.borderless)
+                    }
+                    .swipeActions { Button("Delete", role: .destructive) { model.remove(e.card) } }
+                }
+            }
+            .navigationTitle("Scanned: \(model.list.total)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                // Up here: four buttons don't fit in the bottom bar.
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Clear", role: .destructive) { confirmClear = true }.disabled(model.list.isEmpty)
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    ShareLink(item: model.list.text + "\n")
+                    Spacer()
+                    Button(copied ? "Copied" : "Copy") {
+                        UIPasteboard.general.string = model.list.text + "\n"
+                        copied = true
+                    }
+                    Spacer()
+                    Button("Add to collection…") { sending = true }.disabled(model.list.isEmpty)
+                }
+            }
+            .sheet(isPresented: $sending) { SendView(model: model) }
+            .confirmationDialog("Clear the scanned list?", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Clear \(model.list.total) cards", role: .destructive) { model.clearList() }
+            }
+        }
+    }
+
+    func color(_ v: CardStatus.Verdict) -> Color {
+        switch v {
+        case .needed: return .orange
+        case .playset: return .green
+        case .have: return .primary
+        case .none: return .red
+        }
+    }
+}
+
+/// Sends scanned cards to the Mac, where sorcery-mcp adds them to the chosen layer.
+struct SendView: View {
+    @ObservedObject var model: CheckModel
+    @Environment(\.dismiss) var dismiss
+    @State private var layer = "owned"
+    @State private var onlyNeeded = true
+    @State private var message: String?
+
+    var cards: [ScannedCard] {
+        model.list.entries.filter { !onlyNeeded || model.isNeeded($0.card) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("Layer", selection: $layer) {
+                    ForEach(model.layers, id: \.self) { Text($0).tag($0) }
+                }
+                Section {
+                    Toggle("Only cards I need", isOn: $onlyNeeded)
+                } footer: {
+                    Text("Cards you don't have at all, or that a deck or list still misses copies of.")
+                }
+                Section("\(cards.reduce(0) { $0 + $1.qty }) cards") {
+                    ForEach(cards) { Text("\($0.qty)  \($0.card)") }
+                }
+                Section {
+                    Button("Send to the Mac") { message = model.send(cards, layer: layer) }
+                        .disabled(cards.isEmpty || message != nil)
+                } footer: {
+                    Text(message ?? "On the Mac, ask Claude to import your phone scans; it adds them to \(layer).")
+                }
+            }
+            .navigationTitle("Add to collection")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .onAppear { if !model.canSend { message = "Choose the Sorcery folder (not only the file) once, so the app may write to it." } }
         }
     }
 }
