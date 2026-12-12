@@ -1,0 +1,34 @@
+#!/bin/bash
+# Builds "Sorcery Scanner.app" next to this script. The bundle is needed for camera access:
+# macOS asks for permission only for apps with NSCameraUsageDescription, and offers the iPhone
+# (Continuity Camera) only to apps with NSCameraUseContinuityCameraDeviceType.
+set -euo pipefail
+cd "$(dirname "$0")"
+swift build -c release
+app="Sorcery Scanner.app"
+rm -rf "./$app"
+mkdir -p "./$app/Contents/MacOS"
+cp .build/release/SorceryScan "./$app/Contents/MacOS/sorcery-scan"
+# The fingerprint index: recognition needs only this, not the reference images.
+mkdir -p "./$app/Contents/Resources"
+cp index/fingerprints.json index/fingerprints.bin "./$app/Contents/Resources/"
+cat > "./$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>sorcery-scan</string>
+    <key>CFBundleIdentifier</key><string>local.sorcery-mcp.scanner</string>
+    <key>CFBundleName</key><string>Sorcery Scanner</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key><string>The scanner recognizes Sorcery cards you hold in front of the camera.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+</dict>
+</plist>
+PLIST
+# Ad-hoc signature: enough to run locally and to get a camera permission prompt.
+codesign --force --sign - "./$app"
+echo "Built $(pwd)/$app"

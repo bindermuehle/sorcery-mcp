@@ -1,0 +1,428 @@
+// The camera window: preview with the detected card outline, the recognized card, and the list
+// of scanned cards. The list goes into the library (the database the MCP server and
+// sorcery-entry use) only when asked, or is copied as text.
+
+import AppKit
+import AVFoundation
+import CoreImage
+import SwiftUI
+
+struct ScannedCard: Identifiable {
+    var id: String { card }
+    let card: String
+    var qty: Int
+}
+
+/// The scan list is saved after every change, so quitting or a crash doesn't lose it.
+private var scanListURL: URL { dataDirectory().appendingPathComponent("scan-list.txt") }
+
+final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published var devices: [AVCaptureDevice] = []
+    @Published var deviceID: String = "" { didSet { if deviceID != oldValue { startCamera() } } }
+    @Published var quad: Quad?
+    @Published var result: Recognition?
+    @Published var layers: [String] = ["owned"]
+    @Published var layer = "owned"
+    @Published var autoAdd = true
+    @Published var scanned: [ScannedCard] = []
+    /// The last thing that happened, e.g. "+1 Blink".
+    @Published var status = ""
+    @Published var confirmClear = false
+    /// The card scanned last: ↑ and ↓ change its count, for several copies of one card.
+    @Published var lastCard: String?
+    @Published var problem: String?
+
+    var hasLibrary: Bool { store != nil }
+
+    var total: Int { scanned.reduce(0) { $0 + $1.qty } }
+
+    /// "N Name" lines in scan order: pastes into Claude, sorcery-entry's lists or deck sites.
+    var listText: String { scanned.map { "\($0.qty) \($0.card)" }.joined(separator: "\n") }
+
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "frames")
+    private var recognizer: Recognizer?
+    private var store: Store?
+    private var busy = false
+    private var lastFrame = Date.distantPast
+
+    // Auto-add: a card counts once it is recognized in `stableFrames` frames in a row. The same
+    // card is added again only after `emptyFrames` frames without a card (it was taken away).
+    private let stableFrames = 3
+    private let emptyFrames = 4
+    private var streakCard: String?
+    private var streak = 0
+    private var empty = 0
+    private var lastAdded: String?
+    private var armed = true
+    /// Every change to the list, so ⌘Z can reverse scans, ↑/↓ and the −/+ buttons alike.
+    private var undoStack: [(card: String, delta: Int)] = []
+
+    override init() {
+        super.init()
+        do {
+            recognizer = Recognizer(index: try FingerprintIndex.load())
+        } catch {
+            problem = "\(error)"
+        }
+        // Without a sorcery-mcp database the list can only be copied as text.
+        if let store = try? Store() {
+            self.store = store
+            layers = (try? store.layers()) ?? ["owned"]
+        }
+        loadList()
+        refreshDevices()
+    }
+
+    private func loadList() {
+        guard let text = try? String(contentsOf: scanListURL, encoding: .utf8) else { return }
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 1)
+            if parts.count == 2, let n = Int(parts[0]), n > 0 {
+                scanned.append(ScannedCard(card: String(parts[1]), qty: n))
+            }
+        }
+        if !scanned.isEmpty { status = "Restored the list from last time: \(total) cards" }
+    }
+
+    private func saveList() {
+        try? (listText + "\n").write(to: scanListURL, atomically: true, encoding: .utf8)
+    }
+
+    func refreshDevices() {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.continuityCamera, .external, .builtInWideAngleCamera],
+            mediaType: .video, position: .unspecified
+        )
+        devices = discovery.devices
+        // Prefer the iPhone: it has the better camera.
+        let preferred = devices.first { $0.deviceType == .continuityCamera } ?? devices.first
+        if deviceID.isEmpty, let d = preferred { deviceID = d.uniqueID }
+    }
+
+    func startCamera() {
+        AVCaptureDevice.requestAccess(for: .video) { granted in
+            guard granted else {
+                DispatchQueue.main.async { self.problem = "No camera access. Allow it in System Settings → Privacy & Security → Camera." }
+                return
+            }
+            self.queue.async { self.configure() }
+        }
+    }
+
+    private func configure() {
+        guard let device = AVCaptureDevice(uniqueID: deviceID), let input = try? AVCaptureDeviceInput(device: device) else { return }
+        session.beginConfiguration()
+        session.inputs.forEach { session.removeInput($0) }
+        session.outputs.forEach { session.removeOutput($0) }
+        session.sessionPreset = .high
+        if session.canAddInput(input) { session.addInput(input) }
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: queue)
+        if session.canAddOutput(output) { session.addOutput(output) }
+        session.commitConfiguration()
+        if !session.isRunning { session.startRunning() }
+    }
+
+    // Runs on `queue`. Late frames are dropped while one is being recognized.
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard !busy, Date().timeIntervalSince(lastFrame) > 0.12,
+              let recognizer, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        busy = true
+        lastFrame = Date()
+        defer { busy = false }
+        let image = CIImage(cvPixelBuffer: buffer)
+        guard let r = try? recognizer.recognize(image) else { return }
+        DispatchQueue.main.async { self.handle(r) }
+    }
+
+    private func handle(_ r: Recognition) {
+        quad = r.quad
+        if r.quad == nil && r.card == nil {
+            empty += 1
+            if empty >= emptyFrames {
+                armed = true
+                streakCard = nil
+                streak = 0
+                result = nil
+            }
+            return
+        }
+        empty = 0
+        result = r
+        guard let card = r.card else { return }
+        if card == streakCard { streak += 1 } else { streakCard = card; streak = 1 }
+        if autoAdd && streak == stableFrames && (armed || card != lastAdded) {
+            add(card)
+        }
+    }
+
+    /// Adds one scanned copy to the list.
+    func add(_ card: String) {
+        adjust(card, by: 1)
+        lastAdded = card
+        lastCard = card
+        armed = false
+        status = "+1 \(card)"
+        NSSound(named: "Tink")?.play()
+    }
+
+    func qty(_ card: String) -> Int {
+        scanned.first { $0.card == card }?.qty ?? 0
+    }
+
+    /// A change made by hand: kept for undo.
+    func adjust(_ card: String, by delta: Int) {
+        let before = qty(card)
+        change(card, by: delta)
+        let done = qty(card) - before
+        if done != 0 { undoStack.append((card, done)) }
+    }
+
+    /// ↑ / ↓: another copy of the last scanned card, or one less.
+    func bumpLast(_ delta: Int) {
+        guard let card = lastCard else { return }
+        adjust(card, by: delta)
+        status = "\(card): \(qty(card)) in the list"
+    }
+
+    private func change(_ card: String, by delta: Int) {
+        if let i = scanned.firstIndex(where: { $0.card == card }) {
+            scanned[i].qty += delta
+            if scanned[i].qty <= 0 { scanned.remove(at: i) }
+        } else if delta > 0 {
+            scanned.append(ScannedCard(card: card, qty: delta))
+        }
+        saveList()
+    }
+
+    /// Space: add the recognized card, or the best guess when unsure.
+    func addCurrent() {
+        if let card = result?.card ?? result?.best?.card { add(card) }
+    }
+
+    func addGuess(_ i: Int) {
+        guard let r = result, i < r.candidates.count else { return }
+        add(r.candidates[i].card)
+    }
+
+    func undo() {
+        guard let last = undoStack.popLast() else { return }
+        change(last.card, by: -last.delta)
+        // Allow the same card to be scanned again right away.
+        lastAdded = nil
+        status = "undo: \(last.card) now \(qty(last.card))"
+    }
+
+    func copyText() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(listText + "\n", forType: .string)
+        status = "Copied \(scanned.count) lines (\(total) cards)"
+    }
+
+    /// Writes the whole list to the chosen layer in one transaction, then empties the list so it
+    /// can't be added twice.
+    func addToLibrary() {
+        guard let store, !scanned.isEmpty else { return }
+        do {
+            try store.addAll(scanned.map { ($0.card, $0.qty) }, layer: layer)
+            status = "Added \(total) cards to \(layer). The list is empty again."
+            clear()
+        } catch {
+            status = "Not added: \(error)"
+        }
+    }
+
+    func clear() {
+        scanned = []
+        undoStack = []
+        lastAdded = nil
+        lastCard = nil
+        saveList()
+    }
+}
+
+// MARK: - preview with outline
+
+final class PreviewView: NSView {
+    let previewLayer: AVCaptureVideoPreviewLayer
+    let outline = CAShapeLayer()
+
+    init(session: AVCaptureSession) {
+        previewLayer = AVCaptureVideoPreviewLayer(session: session)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer = CALayer()
+        layer?.backgroundColor = NSColor.black.cgColor
+        previewLayer.videoGravity = .resizeAspect
+        layer?.addSublayer(previewLayer)
+        outline.fillColor = NSColor.clear.cgColor
+        outline.lineWidth = 4
+        layer?.addSublayer(outline)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        previewLayer.frame = bounds
+        outline.frame = bounds
+    }
+
+    func show(_ quad: Quad?, recognized: Bool) {
+        guard let q = quad else { outline.path = nil; return }
+        // Vision: origin bottom-left. Capture device points: origin top-left.
+        let pts = [q.topLeft, q.topRight, q.bottomRight, q.bottomLeft].map {
+            previewLayer.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: $0.x, y: 1 - $0.y))
+        }
+        let path = CGMutablePath()
+        path.addLines(between: pts)
+        path.closeSubpath()
+        outline.path = path
+        outline.strokeColor = (recognized ? NSColor.systemGreen : NSColor.systemYellow).cgColor
+    }
+}
+
+struct CameraPreview: NSViewRepresentable {
+    let session: AVCaptureSession
+    let quad: Quad?
+    let recognized: Bool
+
+    func makeNSView(context: Context) -> PreviewView { PreviewView(session: session) }
+    func updateNSView(_ view: PreviewView, context: Context) { view.show(quad, recognized: recognized) }
+}
+
+// MARK: - window
+
+struct ScannerView: View {
+    @StateObject var model = ScanModel()
+
+    var body: some View {
+        HStack(spacing: 0) {
+            CameraPreview(session: model.session, quad: model.quad, recognized: model.result?.card != nil)
+                .frame(minWidth: 560, minHeight: 420)
+            Divider()
+            side.frame(width: 330).padding(12)
+        }
+        .onAppear { if model.problem == nil { model.startCamera() } }
+    }
+
+    var side: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let p = model.problem {
+                Text(p).foregroundStyle(.red).textSelection(.enabled)
+            }
+            Picker("Camera", selection: $model.deviceID) {
+                ForEach(model.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+            }
+            Toggle("Add to the list automatically", isOn: $model.autoAdd)
+            Divider()
+            current
+            Spacer(minLength: 4)
+            HStack {
+                Button("Add to list (Space)") { model.addCurrent() }.keyboardShortcut(.space, modifiers: [])
+                Button("Undo (⌘Z)") { model.undo() }.keyboardShortcut("z", modifiers: .command)
+            }
+            if let last = model.lastCard {
+                HStack {
+                    Text("Last scanned: \(last) × \(model.qty(last))").bold().lineLimit(1)
+                    Spacer()
+                    Button("−") { model.bumpLast(-1) }.keyboardShortcut(.downArrow, modifiers: [])
+                    Button("+") { model.bumpLast(1) }.keyboardShortcut(.upArrow, modifiers: [])
+                }
+                // The same with the + and − keys. Hidden: one shortcut per button.
+                Group {
+                    Button("") { model.bumpLast(1) }.keyboardShortcut("+", modifiers: [])
+                    Button("") { model.bumpLast(1) }.keyboardShortcut("=", modifiers: [])
+                    Button("") { model.bumpLast(-1) }.keyboardShortcut("-", modifiers: [])
+                }
+                .frame(width: 0, height: 0).opacity(0)
+                Text("More copies of it? ↑ adds one, ↓ removes one.").font(.caption2).foregroundStyle(.secondary)
+            }
+            Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Divider()
+            Text("Scanned: \(model.total) cards, \(model.scanned.count) different").font(.headline)
+            List {
+                // Newest first, so the last scan is always visible.
+                ForEach(model.scanned.reversed()) { c in
+                    HStack {
+                        Text("\(c.qty)").monospacedDigit().frame(width: 26, alignment: .trailing)
+                        Text(c.card)
+                        Spacer()
+                        Button("−") { model.adjust(c.card, by: -1) }.buttonStyle(.borderless)
+                        Button("+") { model.adjust(c.card, by: 1) }.buttonStyle(.borderless)
+                    }
+                }
+            }
+            .frame(minHeight: 160)
+            if model.hasLibrary {
+                HStack {
+                    Picker("Layer", selection: $model.layer) {
+                        ForEach(model.layers, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 110)
+                    Button("Add to library") { model.addToLibrary() }
+                }
+                .disabled(model.scanned.isEmpty)
+            }
+            HStack {
+                Button("Copy as text") { model.copyText() }
+                Button("Clear…") { model.confirmClear = true }
+            }
+            .disabled(model.scanned.isEmpty)
+        }
+        .confirmationDialog("Clear the scanned list?", isPresented: $model.confirmClear) {
+            Button("Clear \(model.total) cards", role: .destructive) { model.clear() }
+        }
+    }
+
+    @ViewBuilder var current: some View {
+        if let r = model.result, let best = r.best {
+            HStack(alignment: .top, spacing: 10) {
+                if let img = NSImage(contentsOf: imageURL(r.candidates.first { $0.card == (r.card ?? best.card) }?.slug ?? best.slug)) {
+                    Image(nsImage: img).resizable().scaledToFit().frame(width: 110)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    if let card = r.card {
+                        Text(card).font(.title3.bold())
+                        Text(r.ocrConfirmed ? "name read on the card" : "matched by image").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Not sure").font(.title3.bold()).foregroundStyle(.orange)
+                        Text("Pick one:").font(.caption)
+                        ForEach(Array(r.candidates.prefix(3).enumerated()), id: \.offset) { i, c in
+                            Button("\(i + 1)  \(c.card)") { model.addGuess(i) }
+                                .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [])
+                        }
+                    }
+                    Text(String(format: "distance %.2f, gap %.2f", best.distance, r.margin.isFinite ? r.margin : 0))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text(model.quad == nil ? "Put one card on a white surface, e.g. a sheet of paper" : "Looking…")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Otherwise the app keeps running without a window, and opening it again shows nothing.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+struct ScannerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+
+    init() {
+        // Started from Terminal without a bundle launch: make it a normal app with a Dock icon.
+        NSApplication.shared.setActivationPolicy(.regular)
+        DispatchQueue.main.async { NSApplication.shared.activate(ignoringOtherApps: true) }
+    }
+
+    var body: some Scene {
+        WindowGroup("Sorcery Scanner") { ScannerView() }
+    }
+}

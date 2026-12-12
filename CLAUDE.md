@@ -1,7 +1,7 @@
 # sorcery-mcp — handover
 
 Local collection manager for the trading card game **Sorcery: Contested Realm**, used **only through Claude** as an MCP server.
-The owner (Ben) uses it through Claude: every feature is an MCP tool. The one exception is `sorcery-entry`, a terminal app for typing in new cards fast. No web UI.
+The owner (Ben) uses it through Claude: every feature is an MCP tool. The exceptions are `sorcery-entry`, a terminal app for typing in new cards fast, and the camera scanner in `scanner/`. No web UI.
 
 ## Status
 
@@ -12,6 +12,8 @@ Done (`cargo test` passes):
 - `src/lib.rs` holds all modules; `src/main.rs` is the MCP server (`sorcery-mcp`), `src/bin/sorcery-entry.rs` the terminal entry app (ratatui).
 - `src/mcp.rs`: stdio JSON-RPC loop. `src/tools.rs`: tool definitions, handlers, delta logic, card sync.
 - `src/search.rs`: as-you-type search for the entry app (word starts, initials, substrings, typos).
+- `scanner/`: Swift package, Mac app `Sorcery Scanner.app` (`build-app.sh`) and CLI `sorcery-scan` (`fetch`, `index`, `match`, `selftest`). Recognition: Vision rectangle detection (document segmentation as fallback), Core Image perspective correction, Vision feature print against ~1700 reference images (one per artwork, from the public Google Drive folder; Sorcery's CDN must not be used), title OCR when the fingerprint's gap to the next card is under 0.12. Title = largest text, since Vision reads text in any orientation. Thresholds come from `selftest`; keep 0 wrong when changing them. Scans go into a scan list (saved to `scan-list.txt`); "Add to library" writes it to holdings with SQLite in one transaction, "Copy as text" gives `N Name` lines. Independent of sorcery-mcp: `fetch` takes the printings from the card API (`printings.tsv`); the database is optional. The index (`scanner/index/`, 5 MB, feature print revision 2 pinned so it works on macOS 14+) is committed and bundled into the app; rebuild it with `sorcery-scan index scanner/index` when sets are added.
+- `printings` table (from `sync_cards`): slug -> card, set, finish, product. Not used yet; meant for tracking sets in holdings later.
 - Both programs open the same SQLite file: WAL mode plus a 5 s busy timeout, and tool calls use `BEGIN IMMEDIATE`, so neither fails when the other is writing.
 - Each tool call except `sync_cards` runs in one SQLite transaction; a failing tool rolls back.
 - Tests: unit tests in each module; `tests/stdio.rs` spawns the binary and checks `deck_delta` against the fixtures.
