@@ -46,15 +46,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     private var busy = false
     private var lastFrame = Date.distantPast
 
-    // Auto-add: a card counts once it is recognized in `stableFrames` frames in a row. The same
-    // card is added again only after `emptyFrames` frames without a card (it was taken away).
-    private let stableFrames = 3
-    private let emptyFrames = 4
-    private var streakCard: String?
-    private var streak = 0
-    private var empty = 0
-    private var lastAdded: String?
-    private var armed = true
+    private var autoAdder = AutoAdder()
+    /// The card in view was just added and hasn't been taken away: show how to add another copy.
+    @Published var waitingForRemoval = false
+    private var lastCardSeen = Date.distantPast
     /// Every change to the list, so ⌘Z can reverse scans, ↑/↓ and the −/+ buttons alike.
     private var undoStack: [(card: String, delta: Int)] = []
 
@@ -140,31 +135,28 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
     private func handle(_ r: Recognition) {
         quad = r.quad
-        if r.quad == nil && r.card == nil {
-            empty += 1
-            if empty >= emptyFrames {
-                armed = true
-                streakCard = nil
-                streak = 0
-                result = nil
-            }
-            return
+        let now = Date()
+        if r.quad != nil || r.card != nil {
+            lastCardSeen = now
+            result = r
+        } else if now.timeIntervalSince(lastCardSeen) >= autoAdder.rearmAfter {
+            result = nil
         }
-        empty = 0
-        result = r
-        guard let card = r.card else { return }
-        if card == streakCard { streak += 1 } else { streakCard = card; streak = 1 }
-        if autoAdd && streak == stableFrames && (armed || card != lastAdded) {
-            add(card)
-        }
+        // Recognize and track even with automatic adding off, so Space-added cards count too.
+        let toAdd = autoAdder.observe(card: r.card, cardInView: r.quad != nil, at: now)
+        if autoAdd, let card = toAdd { put(card) }
+        waitingForRemoval = autoAdder.waitingForRemoval
     }
 
-    /// Adds one scanned copy to the list.
+    /// Adds one scanned copy to the list by hand (Space, 1–3).
     func add(_ card: String) {
+        autoAdder.added(card)
+        put(card)
+    }
+
+    private func put(_ card: String) {
         adjust(card, by: 1)
-        lastAdded = card
         lastCard = card
-        armed = false
         status = "+1 \(card)"
         NSSound(named: "Tink")?.play()
     }
@@ -210,9 +202,9 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
 
     func undo() {
         guard let last = undoStack.popLast() else { return }
+        // The card usually still lies in view: it is not added again until it was taken away,
+        // otherwise undoing a double count would put it straight back.
         change(last.card, by: -last.delta)
-        // Allow the same card to be scanned again right away.
-        lastAdded = nil
         status = "undo: \(last.card) now \(qty(last.card))"
     }
 
@@ -238,7 +230,6 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     func clear() {
         scanned = []
         undoStack = []
-        lastAdded = nil
         lastCard = nil
         saveList()
     }
@@ -340,6 +331,10 @@ struct ScannerView: View {
                 }
                 .frame(width: 0, height: 0).opacity(0)
                 Text("More copies of it? ↑ adds one, ↓ removes one.").font(.caption2).foregroundStyle(.secondary)
+            }
+            if model.waitingForRemoval {
+                Text("Already on the list. Take it away for a moment to scan it again, or press ↑ for another copy.")
+                    .font(.caption).foregroundStyle(.orange)
             }
             Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Divider()

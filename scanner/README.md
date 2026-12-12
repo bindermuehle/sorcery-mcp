@@ -45,7 +45,7 @@ Nothing has to be downloaded: the fingerprints of all cards are in `index/` and 
 
 1. Put **one card on a white surface**, e.g. a sheet of paper. Sorcery cards have dark borders, which get lost on dark surfaces. The card should fill about half the picture.
 2. A yellow outline shows the card was found; it turns green when the card is recognised. With "Add to the list automatically" on, the card goes on the list after three frames agree.
-3. Take the card away, put the next one down. The same card is added again only after it was taken away, so it is not counted twice while it lies there.
+3. Take the card away, put the next one down. The same card is added again only after no card was in view for 1.5 seconds, so a card isn't counted twice while you move it. For several copies of one card, scan it once and press ↑ for each further copy.
 
 Keys:
 
