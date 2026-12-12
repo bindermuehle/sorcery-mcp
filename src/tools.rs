@@ -1056,7 +1056,7 @@ mod tests {
     fn sample_cards() -> Value {
         json!([
             {"name": "Blink", "engine": {"type": "Magic", "rarity": "Ordinary", "cost": 1, "air": 1, "keywords": [], "rules": "Teleport an ally."},
-             "printings": [{"set": {"name": "Beta"}}, {"set": {"name": "Alpha"}}, {"set": {"name": "Beta"}}]},
+             "printings": [{"set": {"name": "Beta"}}, {"slug": "001-blink-b-s", "set": {"name": "Alpha"}, "meta": {"finish": "Standard", "product": "Booster"}}, {"set": {"name": "Beta"}}]},
             {"name": "Wyvern", "engine": {"type": "Minion", "rarity": "Elite", "cost": 5, "attack": 4, "defense": 4, "fire": 2, "keywords": ["Airborne"], "rules": "Airborne"}},
             {"name": "Zap!", "engine": {"type": "Magic", "rarity": "Exceptional", "cost": 2, "air": 1, "rules": "Deal damage."}},
             {"name": "Archimago", "engine": {"type": "Avatar", "rules": "Avatar."}},
@@ -1078,6 +1078,13 @@ mod tests {
         let db = db_with_cards();
         assert_eq!(db.card_count().unwrap(), 8);
         assert_eq!(db.get_card("blink").unwrap().unwrap().sets, "Alpha, Beta");
+        let printing: (String, String, String, String) = db
+            .conn
+            .query_row("SELECT card, set_name, finish, product FROM printings WHERE slug = '001-blink-b-s'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(printing, ("Blink".into(), "Alpha".into(), "Standard".into(), "Booster".into()));
         assert_eq!(db.resolve("zap").unwrap(), ("Zap!".into(), true, vec![]));
         let (_, ok, sugg) = db.resolve("Wyvern Hatchling").unwrap();
         assert!(!ok);

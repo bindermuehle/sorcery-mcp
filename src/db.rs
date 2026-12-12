@@ -229,6 +229,15 @@ impl Db {
             -- Price per product in EUR: trend, else 30-day average, else lowest offer. NULL = no price.
             CREATE TABLE IF NOT EXISTS cm_prices (product INTEGER PRIMARY KEY, normal REAL, foil REAL);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            -- One row per printing in the official data. The slug is also the file name of the
+            -- printing's image in the public Google Drive folder, which the card scanner uses.
+            CREATE TABLE IF NOT EXISTS printings (
+                slug TEXT PRIMARY KEY,
+                card TEXT NOT NULL COLLATE NOCASE,
+                set_name TEXT NOT NULL,
+                finish TEXT NOT NULL,
+                product TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -401,6 +410,9 @@ impl Db {
                    water=excluded.water, air=excluded.air, keywords=excluded.keywords, rules=excluded.rules,
                    sets=excluded.sets",
             )?;
+            let mut printing = tx.prepare(
+                "INSERT OR REPLACE INTO printings (slug, card, set_name, finish, product) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
             for c in arr {
                 let Some(name) = c.get("name").and_then(|v| v.as_str()) else { continue };
                 let e = c.get("engine").or_else(|| c.get("guardian")).unwrap_or(c);
@@ -446,6 +458,19 @@ impl Db {
                     s("rules"),
                     sets.join(", "),
                 ])?;
+                for p in c.get("printings").and_then(|v| v.as_array()).into_iter().flatten() {
+                    let Some(slug) = p.get("slug").and_then(|v| v.as_str()) else { continue };
+                    let get = |path: &[&str]| {
+                        path.iter().try_fold(p, |v, k| v.get(*k)).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                    };
+                    printing.execute(params![
+                        slug,
+                        name,
+                        get(&["set", "name"]),
+                        get(&["meta", "finish"]),
+                        get(&["meta", "product"]),
+                    ])?;
+                }
                 n += 1;
             }
         }
