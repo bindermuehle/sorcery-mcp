@@ -46,11 +46,11 @@ final class CollectionsTests: XCTestCase {
         FakeServer.bodies = []
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FakeServer.self]
-        web = WebCollection(base: URL(string: "http://10.8.0.1:5180/api/scanner")!, session: URLSession(configuration: config))
+        web = WebCollection(base: URL(string: "http://10.8.0.1:5180/api/collection")!, session: URLSession(configuration: config))
     }
 
     func testStatusFromTheWebService() async throws {
-        FakeServer.routes["GET /api/scanner/status"] = (200, """
+        FakeServer.routes["GET /api/collection/status"] = (200, """
         {"card": "Blink", "holdings": [{"layer": "Standard", "qty": 2}, {"layer": "Foil", "qty": 1}],
          "limit": 4, "needs": [{"list": "Archimago", "kind": "deck", "need": 4}], "price": {"eur": 0.16, "set": "Beta"}}
         """)
@@ -63,7 +63,7 @@ final class CollectionsTests: XCTestCase {
     }
 
     func testOptionalFieldsMayBeLeftOut() async throws {
-        FakeServer.routes["GET /api/scanner/status"] = (200, #"{"card": "Blink", "holdings": [], "limit": null}"#)
+        FakeServer.routes["GET /api/collection/status"] = (200, #"{"card": "Blink", "holdings": [], "limit": null}"#)
         let s = try await web.status("Blink")
         XCTAssertEqual(s?.verdict, CardStatus.Verdict.none)
         XCTAssertNil(s?.price)
@@ -75,7 +75,7 @@ final class CollectionsTests: XCTestCase {
     }
 
     func testServerErrorsAreReported() async {
-        FakeServer.routes["GET /api/scanner/layers"] = (500, "kaputt")
+        FakeServer.routes["GET /api/collection/layers"] = (500, "kaputt")
         do {
             _ = try await web.layers()
             XCTFail("expected an error")
@@ -85,7 +85,7 @@ final class CollectionsTests: XCTestCase {
     }
 
     func testAddSendsTheCards() async throws {
-        FakeServer.routes["POST /api/scanner/add"] = (200, #"{"added": 3}"#)
+        FakeServer.routes["POST /api/collection/add"] = (200, #"{"added": 3}"#)
         var list = ScanList()
         list.change("Blink", by: 2)
         list.change("Wyvern", by: 1)
@@ -99,7 +99,7 @@ final class CollectionsTests: XCTestCase {
     func testConfigRoundTripAndURLCheck() {
         let defaults = UserDefaults(suiteName: "CollectionsTests-\(UUID().uuidString)")!
         XCTAssertEqual(CollectionConfig.load(defaults), CollectionConfig())
-        let config = CollectionConfig(kind: .web, webURL: " http://10.8.0.1:5180/api/scanner ")
+        let config = CollectionConfig(kind: .web, webURL: " http://10.8.0.1:5180/api/collection ")
         config.save(defaults)
         XCTAssertEqual(CollectionConfig.load(defaults), config)
         XCTAssertEqual(config.webBase?.host, "10.8.0.1")
@@ -116,7 +116,7 @@ final class CollectionsTests: XCTestCase {
     }
 
     /// Against a running web collection, e.g. sorcery-db with its scanner interface:
-    /// WEB_COLLECTION_TEST_URL=http://127.0.0.1:5180/api/scanner swift test --filter CollectionsTests
+    /// WEB_COLLECTION_TEST_URL=http://127.0.0.1:5180/api/collection swift test --filter CollectionsTests
     /// It adds one foil Blink there.
     func testAgainstARunningWebCollection() async throws {
         guard let url = ProcessInfo.processInfo.environment["WEB_COLLECTION_TEST_URL"].flatMap(URL.init(string:)) else {

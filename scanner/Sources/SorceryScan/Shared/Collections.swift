@@ -23,7 +23,7 @@ enum CollectionKind: String, Codable, CaseIterable, Identifiable {
 /// The chosen collection, kept in the app's settings.
 struct CollectionConfig: Codable, Equatable {
     var kind: CollectionKind = .sorceryMCP
-    /// Base URL of a web collection, e.g. http://10.8.0.1:5180/api/scanner
+    /// Base URL of a web collection, e.g. http://10.8.0.1:5180/api/collection
     var webURL: String = ""
 
     static let defaultsKey = "collectionConfig"

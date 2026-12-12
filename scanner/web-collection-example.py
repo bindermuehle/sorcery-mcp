@@ -1,6 +1,6 @@
 # A minimal web collection for the scanner apps: the interface in COLLECTIONS.md, with two
 # made-up cards. To try the apps against it: python3 web-collection-example.py 8765, then set
-# the collection URL to http://127.0.0.1:8765/api/scanner (simulator or Mac).
+# the collection URL to http://127.0.0.1:8765/api/collection (simulator or Mac).
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,9 +24,9 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path == "/api/scanner/layers":
+        if u.path == "/api/collection/layers":
             return self.reply(200, ["Standard", "Foil"])
-        if u.path == "/api/scanner/status":
+        if u.path == "/api/collection/status":
             card = parse_qs(u.query).get("card", [""])[0]
             if card not in CARDS:
                 return self.reply(404, {"error": "unknown card"})
@@ -35,7 +35,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if urlparse(self.path).path == "/api/scanner/add":
+        if urlparse(self.path).path == "/api/collection/add":
             req = json.loads(body)
             added.append(req)
             print("ADD", json.dumps(req), flush=True)

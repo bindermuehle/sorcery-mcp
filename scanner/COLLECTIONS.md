@@ -9,7 +9,7 @@ The Mac scanner and the iPhone app (Sorcery Check) can work with different colle
 
 ## sorcery-db
 
-sorcery-db offers the web interface below once its pull request for it is merged and deployed: then choose "Web service" with `http://10.8.0.1:5180/api/scanner` (over WireGuard).
+sorcery-db offers the web interface below once its pull request for it is merged and deployed: then choose "Web service" with `http://10.8.0.1:5180/api/collection` (over WireGuard).
 
 ## Other collections
 
@@ -17,7 +17,7 @@ A new kind of collection either implements the web interface below (no change to
 
 ## Web interface
 
-Three requests below a base URL, e.g. `http://10.8.0.1:5180/api/scanner`. JSON, UTF-8. No authentication: the apps expect the service to be reachable only where it should be (e.g. VPN). Plain `http` is allowed.
+Three requests below a base URL, e.g. `http://10.8.0.1:5180/api/collection`. JSON, UTF-8. No authentication: the apps expect the service to be reachable only where it should be (e.g. VPN). Plain `http` is allowed.
 
 Card names are the official English names from api.sorcerytcg.com, as printed on the card (`Maelström`, `13 Treasures of Britain`).
 

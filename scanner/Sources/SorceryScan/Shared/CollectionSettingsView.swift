@@ -20,7 +20,7 @@ struct CollectionSettingsView: View {
             case .sorceryMCP:
                 Text(localDescription).font(.caption).foregroundStyle(.secondary)
             case .web:
-                TextField("URL", text: $config.webURL, prompt: Text("http://10.8.0.1:5180/api/scanner"))
+                TextField("URL", text: $config.webURL, prompt: Text("http://10.8.0.1:5180/api/collection"))
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
