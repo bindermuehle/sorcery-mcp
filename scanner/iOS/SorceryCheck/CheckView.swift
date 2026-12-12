@@ -74,18 +74,32 @@ struct CheckView: View {
             if case .success(let url) = result { model.useFile(url) }
         }
         .sheet(isPresented: $model.showingList) { ScannedListView(model: model) }
+        .sheet(isPresented: $model.showingSettings) {
+            NavigationStack {
+                CollectionSettingsView(
+                    config: model.config,
+                    localDescription: "sorcery-mcp's copy of your collection in iCloud Drive (folder Sorcery). Added cards go to its Inbox; on the Mac, Claude imports them."
+                ) { model.useConfig($0) }
+                .navigationTitle("Collection")
+            }
+        }
     }
 
     var topBar: some View {
         HStack {
-            if let date = model.collectionDate, model.hasCollection {
+            if model.config.kind != .sorceryMCP, model.hasCollection {
+                Text("Live: \(model.collectionTitle)").font(.caption)
+            } else if let date = model.collectionDate, model.hasCollection {
                 Text("Collection of \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption)
             } else {
                 Text("No collection yet").font(.caption)
             }
             Spacer()
             Button("Scanned (\(model.list.total))") { model.showingList = true }.font(.caption)
-            Button("Sorcery folder") { model.choosingFile = true }.font(.caption)
+            if model.config.kind == .sorceryMCP {
+                Button("Folder") { model.choosingFile = true }.font(.caption)
+            }
+            Button { model.showingSettings = true } label: { Image(systemName: "gearshape") }.font(.caption)
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -110,7 +124,9 @@ struct CheckView: View {
                 if let s = model.status {
                     statusLines(s)
                 } else if !model.hasCollection {
-                    Text("Tap \"Sorcery folder\" and choose iCloud Drive → Sorcery to see what you have.")
+                    Text(model.config.kind != .sorceryMCP
+                         ? "Set up the collection in Collection settings (gear)."
+                         : "Tap \"Folder\" and choose iCloud Drive → Sorcery to see what you have.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             } else {
@@ -171,6 +187,8 @@ struct ScannedListView: View {
                                 Text(s.headline).font(.caption).foregroundStyle(color(s.verdict))
                             }
                         }
+                        // A web service answers in a moment; ask once per card.
+                        .task { if model.status(for: e.card) == nil { model.refreshStatus(e.card) } }
                         Spacer()
                         Button("−") { model.adjust(e.card, by: -1) }.buttonStyle(.borderless)
                         Button("+") { model.adjust(e.card, by: 1) }.buttonStyle(.borderless)
@@ -221,6 +239,7 @@ struct SendView: View {
     @State private var layer = "owned"
     @State private var onlyNeeded = true
     @State private var message: String?
+    @State private var sendingNow = false
 
     var cards: [ScannedCard] {
         model.list.entries.filter { !onlyNeeded || model.isNeeded($0.card) }
@@ -241,16 +260,31 @@ struct SendView: View {
                     ForEach(cards) { Text("\($0.qty)  \($0.card)") }
                 }
                 Section {
-                    Button("Send to the Mac") { message = model.send(cards, layer: layer) }
-                        .disabled(cards.isEmpty || message != nil)
+                    Button(model.config.kind != .sorceryMCP ? "Add to \(model.collectionTitle)" : "Send to the Mac") {
+                        sendingNow = true
+                        Task {
+                            message = await model.send(cards, layer: layer)
+                            sendingNow = false
+                        }
+                    }
+                    .disabled(cards.isEmpty || message != nil || sendingNow)
                 } footer: {
-                    Text(message ?? "On the Mac, ask Claude to import your phone scans; it adds them to \(layer).")
+                    Text(message ?? (model.config.kind != .sorceryMCP
+                        ? "Adds them to \(layer) in \(model.collectionTitle) right away."
+                        : "On the Mac, ask Claude to import your phone scans; it adds them to \(layer)."))
                 }
             }
             .navigationTitle("Add to collection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .onAppear { if !model.canSend { message = "Choose the Sorcery folder (not only the file) once, so the app may write to it." } }
+            .onAppear {
+                if let first = model.layers.first, !model.layers.contains(layer) { layer = first }
+                if !model.canSend {
+                    message = model.config.kind != .sorceryMCP
+                        ? "Set up the collection in Collection settings first."
+                        : "Choose the Sorcery folder (not only the file) once, so the app may write to it."
+                }
+            }
         }
     }
 }

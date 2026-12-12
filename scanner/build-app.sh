@@ -42,6 +42,10 @@ cat > "./$app/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>The scanner recognizes Sorcery cards you hold in front of the camera.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>The scanner talks to the collection service you set up, e.g. on your network or VPN.</string>
+    <!-- Web collections are often plain http behind a VPN (sorcery-db: http://10.8.0.1:5180). The URL is
+         the user's own setting, so http is allowed. -->
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
 </dict>
 </plist>
 PLIST

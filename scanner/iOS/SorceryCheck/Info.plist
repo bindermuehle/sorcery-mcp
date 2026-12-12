@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged with the keys Xcode generates. Here only what build settings can't express. -->
+<plist version="1.0">
+<dict>
+	<!-- Web collections are often plain http behind a VPN (sorcery-db: http://10.8.0.1:5180).
+	     The URL is the user's own setting, so http is allowed. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+</dict>
+</plist>

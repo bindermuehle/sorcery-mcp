@@ -100,6 +100,10 @@ On 2000 synthetic test photos: 84–87% recognised, 0 wrong, the rest unsure. Re
 
 `icon/draw.swift` draws the icon of both apps (`swift icon/draw.swift icon/icon-1024.png`); `build-app.sh` makes the Mac icon from it, the iPhone app has a copy in its asset catalog.
 
+## Collections
+
+Both apps can use sorcery-mcp or any collection app that offers a small web interface, e.g. sorcery-db. Choose it in the app (Mac: "Change…" next to "Collection"; iPhone: the gear). The interface and how to add more kinds of collections: [COLLECTIONS.md](COLLECTIONS.md).
+
 ## Command line
 
 The app's program also has commands (`scan="Sorcery Scanner.app/Contents/MacOS/sorcery-scan"`):

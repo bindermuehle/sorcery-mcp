@@ -1,4 +1,6 @@
-// Camera, recognition and the collection copy for the iPhone app.
+// Camera, recognition and the collection for the iPhone app. The collection is either
+// sorcery-mcp's copy in iCloud Drive (cards are sent to its Inbox) or a web service, as chosen
+// in Collection settings.
 
 import AVFoundation
 import CoreImage
@@ -12,7 +14,9 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     /// The card on screen. It stays after the card is taken away, so the result can be read.
     @Published var shownCard: String?
     @Published var status: CardStatus?
-    /// When sorcery-mcp last wrote the collection copy.
+    /// What the collection says per card, filled as answers arrive (a web service takes a moment).
+    @Published var statuses: [String: CardStatus] = [:]
+    /// When sorcery-mcp last wrote the collection copy; nil for a web service.
     @Published var collectionDate: Date?
     @Published var hasCollection = false
     @Published var problem: String?
@@ -20,14 +24,16 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     /// Every card recognized, to share or copy as "N Name" lines.
     @Published var list = ScanList.load()
     @Published var showingList = false
-    /// The Sorcery folder was chosen (not only the collection file): cards can be sent to the Mac.
+    @Published var showingSettings = false
+    @Published var config = CollectionConfig.load()
+    /// Cards can be added: a web service, or the Sorcery folder (not only the file) was chosen.
     @Published var canSend = false
     @Published var layers = ["owned", "ordered", "promised"]
 
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "frames")
     private var recognizer: Recognizer?
-    private var store: Store?
+    private var collection: CardCollection?
     private var busy = false
     private var lastFrame = Date.distantPast
     // A new card replaces the shown one once two frames in a row agree.
@@ -42,6 +48,8 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     /// The app's own copy of the chosen file. SQLite needs a local file; iCloud Drive files can
     /// be evicted or change underneath.
     private var localCopy: URL { dataDirectory().appendingPathComponent("collection.db") }
+
+    var collectionTitle: String { collection?.title ?? "none" }
 
     override init() {
         super.init()
@@ -60,6 +68,12 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
 
     // MARK: - collection
 
+    func useConfig(_ config: CollectionConfig) {
+        self.config = config
+        config.save()
+        reloadCollection()
+    }
+
     /// The folder (or, as in the first version, the collection file) picked in the Files dialog:
     /// remember it, then load it.
     func useFile(_ url: URL) {
@@ -75,17 +89,35 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         reloadCollection()
     }
 
-    /// Copies the chosen file again (it changes with every change on the Mac) and opens the copy.
-    /// Without network the previous copy stays in use.
+    /// Sets up the chosen collection again, e.g. when the app comes back to the screen: the Mac
+    /// may have changed the collection meanwhile.
     func reloadCollection() {
-        defer { openLocalCopy() }
+        statuses = [:]
+        problem = nil
+        switch config.kind {
+        case .web:
+            collection = config.remoteCollection()
+            hasCollection = collection != nil
+            canSend = collection != nil
+            collectionDate = nil
+            if collection == nil { problem = "Set the URL in Collection settings (gear)." }
+        case .sorceryMCP:
+            copyChosenFile()
+            openLocalCopy()
+        }
+        loadLayers()
+        if let card = shownCard { show(card) }
+    }
+
+    /// Copies the chosen file again (it changes with every change on the Mac). Without network the
+    /// previous copy stays in use.
+    private func copyChosenFile() {
         guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return }
         var stale = false
-        guard let chosen = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
             problem = "Choose the Sorcery folder again."
             return
         }
-        let url = chosen
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         if stale, let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
@@ -96,7 +128,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         let file = canSend ? url.appendingPathComponent("sorcery-collection.db") : url
         try? FileManager.default.startDownloadingUbiquitousItem(at: file)
         // Close the open copy before replacing the file under it.
-        store = nil
+        collection = nil
         var coordinationError: NSError?
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { readable in
@@ -116,31 +148,52 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
         if let e = coordinationError ?? copyError {
             problem = "Collection not updated, showing the last copy: \(e.localizedDescription)"
-        } else {
-            problem = nil
         }
     }
 
     private func openLocalCopy() {
-        store = nil
+        collection = nil
         hasCollection = false
         guard FileManager.default.fileExists(atPath: localCopy.path) else { return }
         do {
             let store = try Store(path: localCopy, readOnly: true)
-            self.store = store
+            collection = PhoneCopyCollection(store: store) { [weak self] cards, layer in
+                guard let self else { throw StoreError(description: "app closed") }
+                return try self.writeToInbox(cards, layer: layer)
+            }
             hasCollection = true
-            layers = (try? store.layers()) ?? layers
             collectionDate = (try? localCopy.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         } catch {
             problem = "The collection file can't be read: \(error)"
         }
-        if let card = shownCard { show(card) }
+    }
+
+    private func loadLayers() {
+        guard let collection else { return }
+        Task { @MainActor in
+            if let found = try? await collection.layers(), !found.isEmpty { layers = found }
+        }
+    }
+
+    /// Asks the collection about a card; the answer lands in `statuses`.
+    func refreshStatus(_ card: String) {
+        guard let collection else { return }
+        Task { @MainActor in
+            do {
+                let s = try await collection.status(card)
+                statuses[card] = s
+                if card == shownCard { status = s }
+            } catch {
+                problem = "\(error)"
+            }
+        }
     }
 
     /// Puts a card on screen with its status.
     func show(_ card: String) {
         shownCard = card
-        status = try? store?.status(card)
+        status = statuses[card]
+        refreshStatus(card)
     }
 
     /// A guess tapped when the scanner was unsure: that's the card.
@@ -151,7 +204,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     func status(for card: String) -> CardStatus? {
-        try? store?.status(card)
+        statuses[card]
     }
 
     private func addToList(_ card: String) {
@@ -175,7 +228,8 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         list.save()
     }
 
-    /// Cards the collection doesn't have, or that a deck or list still misses copies of.
+    /// Cards the collection doesn't have, or that a deck or list still misses copies of. Unknown
+    /// status counts as needed.
     func isNeeded(_ card: String) -> Bool {
         guard let s = status(for: card) else { return true }
         switch s.verdict {
@@ -184,14 +238,31 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
     }
 
-    /// Writes the cards to Sorcery/Inbox for sorcery-mcp's import_phone_scans, then takes them off
-    /// the list. Returns a message for the screen.
-    func send(_ cards: [ScannedCard], layer: String) -> String {
-        guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return "Choose the Sorcery folder first." }
+    /// Adds the cards to the collection, then takes them off the list. Returns a message.
+    @MainActor
+    func send(_ cards: [ScannedCard], layer: String) async -> String {
+        guard let collection else { return "No collection set up." }
+        do {
+            let message = try await collection.add(cards, layer: layer)
+            for c in cards { list.remove(c.card) }
+            list.save()
+            for c in cards { statuses[c.card] = nil }
+            return message
+        } catch {
+            return "Not added: \(error)"
+        }
+    }
+
+    /// sorcery-mcp can't be written from the phone: the cards go to Sorcery/Inbox, and Claude's
+    /// import_phone_scans adds them on the Mac.
+    private func writeToInbox(_ cards: [ScannedCard], layer: String) throws -> String {
+        guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else {
+            throw StoreError(description: "Choose the Sorcery folder first.")
+        }
         var stale = false
         guard let folder = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
               folder.hasDirectoryPath
-        else { return "Choose the Sorcery folder (not only the file) once, so the app may write to it." }
+        else { throw StoreError(description: "Choose the Sorcery folder (not only the file) once, so the app may write to it.") }
         let access = folder.startAccessingSecurityScopedResource()
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
 
@@ -210,9 +281,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 writeError = error
             }
         }
-        if let e = coordinationError ?? writeError { return "Not sent: \(e.localizedDescription)" }
-        for c in cards { list.remove(c.card) }
-        list.save()
+        if let e = coordinationError ?? writeError { throw e }
         let total = cards.reduce(0) { $0 + $1.qty }
         return "Sent \(total) cards for \(layer). On the Mac, ask Claude to import your phone scans."
     }

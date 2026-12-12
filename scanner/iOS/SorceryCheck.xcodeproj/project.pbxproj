@@ -10,9 +10,22 @@
 		5C0000000000000000000001 /* SorceryCheck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SorceryCheck.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		5C0000000000000000000080 /* Exceptions for "SorceryCheck" folder in "SorceryCheck" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 5C0000000000000000000040 /* SorceryCheck */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		5C0000000000000000000010 /* SorceryCheck */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				5C0000000000000000000080 /* Exceptions for "SorceryCheck" folder in "SorceryCheck" target */,
+			);
 			path = SorceryCheck;
 			sourceTree = "<group>";
 		};
@@ -242,8 +255,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = SorceryCheck/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Sorcery Check";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Sorcery Check recognizes the card you point the camera at.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Sorcery Check asks the collection service you set up, e.g. on your network or VPN.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
@@ -267,8 +282,10 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = SorceryCheck/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Sorcery Check";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Sorcery Check recognizes the card you point the camera at.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Sorcery Check asks the collection service you set up, e.g. on your network or VPN.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;

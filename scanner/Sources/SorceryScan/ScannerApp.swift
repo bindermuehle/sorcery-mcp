@@ -25,7 +25,12 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     @Published var lastCard: String?
     @Published var problem: String?
 
-    var hasLibrary: Bool { store != nil }
+    /// Where "Add to library" goes: chosen in Collection settings.
+    @Published var config = CollectionConfig.load()
+    @Published var showingSettings = false
+    private(set) var collection: CardCollection?
+    var hasLibrary: Bool { collection != nil }
+    var collectionTitle: String { collection?.title ?? "none" }
 
     var total: Int { list.total }
 
@@ -53,11 +58,9 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         } catch {
             problem = "\(error)"
         }
-        // Without a sorcery-mcp database the list can only be copied as text.
-        if let store = try? Store() {
-            self.store = store
-            layers = (try? store.layers()) ?? ["owned"]
-        }
+        // Without a sorcery-mcp database (and no web collection) the list can only be copied as text.
+        store = try? Store()
+        useCollection(config)
         loadList()
         refreshDevices()
     }
@@ -190,20 +193,37 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         status = "Copied \(scanned.count) lines (\(total) cards)"
     }
 
-    /// Writes the whole list to the chosen layer in one transaction, then empties the list so it
-    /// can't be added twice.
-    func addToLibrary() {
-        guard let store, !scanned.isEmpty else { return }
-        do {
-            try store.addAll(scanned.map { ($0.card, $0.qty) }, layer: layer)
-            status = "Added \(total) cards to \(layer). The list is empty again."
-            clear()
-            // The iPhone app reads this copy. A failure doesn't undo the adding.
-            if let copy = defaultExportPath() {
-                do { try store.exportSnapshot(to: copy) } catch { status += " Copy for the iPhone not written: \(error)" }
+    /// Switches to the chosen collection and loads its layers.
+    func useCollection(_ config: CollectionConfig) {
+        self.config = config
+        config.save()
+        collection = config.kind == .sorceryMCP ? store.map(LibraryCollection.init(store:)) : config.remoteCollection()
+        layers = ["owned"]
+        layer = "owned"
+        guard let collection else { return }
+        Task { @MainActor in
+            do {
+                let found = try await collection.layers()
+                if !found.isEmpty { layers = found; layer = found[0] }
+            } catch {
+                status = "\(error)"
             }
-        } catch {
-            status = "Not added: \(error)"
+        }
+    }
+
+    /// Adds the whole list to the chosen layer of the collection, then empties the list so it
+    /// can't be added twice. sorcery-mcp writes it in one transaction.
+    func addToLibrary() {
+        guard let collection, !scanned.isEmpty else { return }
+        let cards = scanned, layer = layer
+        status = "Adding…"
+        Task { @MainActor in
+            do {
+                status = try await collection.add(cards, layer: layer) + " The list is empty again."
+                clear()
+            } catch {
+                status = "Not added: \(error)"
+            }
         }
     }
 
@@ -289,6 +309,11 @@ struct ScannerView: View {
                 ForEach(model.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
             }
             Toggle("Add to the list automatically", isOn: $model.autoAdd)
+            HStack {
+                Text("Collection: \(model.collectionTitle)").font(.caption)
+                Spacer()
+                Button("Change…") { model.showingSettings = true }.font(.caption)
+            }
             Divider()
             current
             Spacer(minLength: 4)
@@ -339,7 +364,7 @@ struct ScannerView: View {
                     }
                     .labelsHidden()
                     .frame(width: 110)
-                    Button("Add to library") { model.addToLibrary() }
+                    Button("Add to \(model.collectionTitle)") { model.addToLibrary() }
                 }
                 .disabled(model.scanned.isEmpty)
             }
@@ -348,6 +373,12 @@ struct ScannerView: View {
                 Button("Clear…") { model.confirmClear = true }
             }
             .disabled(model.scanned.isEmpty)
+        }
+        .sheet(isPresented: $model.showingSettings) {
+            CollectionSettingsView(
+                config: model.config,
+                localDescription: "The sorcery-mcp database on this Mac. Added cards also go to the iPhone app's copy in iCloud Drive."
+            ) { model.useCollection($0) }
         }
         .confirmationDialog("Clear the scanned list?", isPresented: $model.confirmClear) {
             Button("Clear \(model.total) cards", role: .destructive) { model.clear() }

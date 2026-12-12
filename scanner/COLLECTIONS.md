@@ -1,0 +1,64 @@
+# Collections for the scanner apps
+
+The Mac scanner and the iPhone app (Sorcery Check) can work with different collections. Choose one in the app: on the Mac with "Change…" next to "Collection" in the side panel, on the iPhone with the gear in the top bar.
+
+| Kind | Mac scanner | iPhone app |
+|---|---|---|
+| sorcery-mcp | Reads and writes the sorcery-mcp database on the Mac | Reads sorcery-mcp's copy in `iCloud Drive/Sorcery`; added cards go to `Sorcery/Inbox`, and Claude's `import_phone_scans` adds them on the Mac |
+| Web service | Asks and adds over HTTP | Asks and adds over HTTP, live (the phone must reach the service, e.g. VPN on) |
+
+## sorcery-db
+
+sorcery-db offers the web interface below once its pull request for it is merged and deployed: then choose "Web service" with `http://10.8.0.1:5180/api/scanner` (over WireGuard).
+
+## Other collections
+
+A new kind of collection either implements the web interface below (no change to the apps), or gets a case in `CollectionKind` and a type conforming to `CardCollection` in `Sources/SorceryScan/Shared/Collections.swift`.
+
+## Web interface
+
+Three requests below a base URL, e.g. `http://10.8.0.1:5180/api/scanner`. JSON, UTF-8. No authentication: the apps expect the service to be reachable only where it should be (e.g. VPN). Plain `http` is allowed.
+
+Card names are the official English names from api.sorcerytcg.com, as printed on the card (`Maelström`, `13 Treasures of Britain`).
+
+`web-collection-example.py` implements all three with made-up data.
+
+### `GET {base}/status?card=<name>`
+
+What the collection says about one card. `404` if the service doesn't know the card.
+
+```json
+{
+  "card": "Magic Missiles",
+  "holdings": [{ "layer": "Standard", "qty": 1 }, { "layer": "Foil", "qty": 1 }],
+  "limit": 3,
+  "needs": [{ "list": "Feuer-Deck", "kind": "deck", "need": 3 }],
+  "price": { "eur": 0.06, "set": "Beta" }
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `card` | yes | The card's name |
+| `holdings` | yes | Copies per layer; any layer names (owned/ordered, Standard/Foil, …). Empty list: none. All layers count towards "enough" |
+| `limit` | no | Copies a deck may have (Ordinary 4, Exceptional 3, Elite 2, Unique 1, Avatar 1); `null` or absent: no limit |
+| `needs` | no | Decks or lists containing the card and how many copies each needs (all sections together). Leave out lists that don't want the card, e.g. sell lists |
+| `price` | no | Price per copy in EUR, and the set it applies to (`set` may be absent) |
+
+The apps show "Need N more for <list>" when a list needs more than the copies in all layers, else "Enough" when the copies reach `limit`, else how many there are.
+
+### `GET {base}/layers`
+
+The layers cards can be added to, the first is the default: `["owned", "ordered"]`. A collection without layers returns one, e.g. `["Sammlung"]`.
+
+### `POST {base}/add`
+
+Adds scanned cards. Body:
+
+```json
+{ "layer": "owned", "cards": [{ "card": "Blink", "qty": 2 }, { "card": "Wyvern", "qty": 1 }] }
+```
+
+Answer `200` with `{ "added": 3 }`, optionally with `"message": "…"` to show instead of the apps' own. All or nothing: on any error answer non-2xx with a short text; the apps show it and keep the cards on their list.
+
+The apps send card names only. A collection that tracks printings (set, foil) chooses one itself, e.g. the newest booster printing.
