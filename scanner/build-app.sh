@@ -24,9 +24,9 @@ for px in 16 32 128 256 512; do
 done
 mkdir -p "./$app/Contents/Resources"
 iconutil -c icns "$iconset" -o "./$app/Contents/Resources/AppIcon.icns"
-# The fingerprint index: recognition needs only this, not the reference images.
+# The fingerprint index (recognition needs only this, not the reference images) and the card database.
 mkdir -p "./$app/Contents/Resources"
-cp index/fingerprints.json index/fingerprints.bin "./$app/Contents/Resources/"
+cp index/fingerprints.json index/fingerprints.bin index/cards.json "./$app/Contents/Resources/"
 cat > "./$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -37,7 +37,7 @@ cat > "./$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>Sorcery Scanner</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleShortVersionString</key><string>0.3.0</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>The scanner recognizes Sorcery cards you hold in front of the camera.</string>

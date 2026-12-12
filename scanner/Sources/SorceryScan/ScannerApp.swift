@@ -23,6 +23,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     @Published var confirmClear = false
     /// The card scanned last: ↑ and ↓ change its count, for several copies of one card.
     @Published var lastCard: String?
+    /// The finish of the last scanned copy: F switches it.
+    @Published var lastFoil = false
+    /// New scans are foil copies, for scanning a batch of foils.
+    @Published var foilMode = false
     @Published var problem: String?
 
     /// Where "Add to library" goes: chosen in Collection settings.
@@ -49,7 +53,13 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     @Published var waitingForRemoval = false
     private var lastCardSeen = Date.distantPast
     /// Every change to the list, so ⌘Z can reverse scans, ↑/↓ and the −/+ buttons alike.
-    private var undoStack: [(card: String, delta: Int)] = []
+    /// Every change to the list (scans, ↑/↓, −/+, F), so ⌘Z can reverse each.
+    private var undoStack: [Change] = []
+
+    private enum Change {
+        case count(card: String, foil: Bool, delta: Int)
+        case finish(card: String, fromFoil: Bool)
+    }
 
     override init() {
         super.init()
@@ -141,31 +151,50 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     }
 
     private func put(_ card: String) {
-        adjust(card, by: 1)
+        adjust(card, by: 1, foil: foilMode)
         lastCard = card
-        status = "+1 \(card)"
+        lastFoil = foilMode
+        status = "+1 \(card)\(foilMode ? " (Foil)" : "")"
         NSSound(named: "Tink")?.play()
     }
 
-    func qty(_ card: String) -> Int { list.qty(card) }
+    func qty(_ card: String, foil: Bool = false) -> Int { list.qty(card, foil: foil) }
 
     /// A change made by hand: kept for undo.
-    func adjust(_ card: String, by delta: Int) {
-        let before = qty(card)
-        change(card, by: delta)
-        let done = qty(card) - before
-        if done != 0 { undoStack.append((card, done)) }
+    func adjust(_ card: String, by delta: Int, foil: Bool = false) {
+        let before = qty(card, foil: foil)
+        change(card, by: delta, foil: foil)
+        let done = qty(card, foil: foil) - before
+        if done != 0 { undoStack.append(.count(card: card, foil: foil, delta: done)) }
     }
 
     /// ↑ / ↓: another copy of the last scanned card, or one less.
     func bumpLast(_ delta: Int) {
         guard let card = lastCard else { return }
-        adjust(card, by: delta)
-        status = "\(card): \(qty(card)) in the list"
+        adjust(card, by: delta, foil: lastFoil)
+        status = "\(card)\(lastFoil ? " (Foil)" : ""): \(qty(card, foil: lastFoil)) in the list"
     }
 
-    private func change(_ card: String, by delta: Int) {
-        list.change(card, by: delta)
+    /// F: the last scanned copy is foil after all (or normal after all).
+    func toggleLastFoil() {
+        guard let card = lastCard, qty(card, foil: lastFoil) > 0 else { return }
+        list.switchFinish(card, from: lastFoil, count: 1)
+        list.save()
+        undoStack.append(.finish(card: card, fromFoil: lastFoil))
+        lastFoil.toggle()
+        status = "\(card): one copy is \(lastFoil ? "foil" : "normal")"
+    }
+
+    /// The whole line switches between normal and foil.
+    func toggleFoil(_ entry: ScannedCard) {
+        for _ in 0..<entry.qty { undoStack.append(.finish(card: entry.card, fromFoil: entry.foil)) }
+        list.switchFinish(entry.card, from: entry.foil)
+        list.save()
+        if entry.card == lastCard && entry.foil == lastFoil { lastFoil.toggle() }
+    }
+
+    private func change(_ card: String, by delta: Int, foil: Bool = false) {
+        list.change(card, by: delta, foil: foil)
         list.save()
     }
 
@@ -183,8 +212,16 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         guard let last = undoStack.popLast() else { return }
         // The card usually still lies in view: it is not added again until it was taken away,
         // otherwise undoing a double count would put it straight back.
-        change(last.card, by: -last.delta)
-        status = "undo: \(last.card) now \(qty(last.card))"
+        switch last {
+        case .count(let card, let foil, let delta):
+            change(card, by: -delta, foil: foil)
+            status = "undo: \(card)\(foil ? " (Foil)" : "") now \(qty(card, foil: foil))"
+        case .finish(let card, let fromFoil):
+            list.switchFinish(card, from: !fromFoil, count: 1)
+            list.save()
+            if card == lastCard { lastFoil = fromFoil }
+            status = "undo: one \(card) is \(fromFoil ? "foil" : "normal") again"
+        }
     }
 
     func copyText() {
@@ -203,6 +240,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         guard let collection else { return }
         Task { @MainActor in
             do {
+                try await collection.refresh()
                 let found = try await collection.layers()
                 if !found.isEmpty { layers = found; layer = found[0] }
             } catch {
@@ -309,6 +347,7 @@ struct ScannerView: View {
                 ForEach(model.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
             }
             Toggle("Add to the list automatically", isOn: $model.autoAdd)
+            Toggle("Scanning foils (new scans are foil)", isOn: $model.foilMode)
             HStack {
                 Text("Collection: \(model.collectionTitle)").font(.caption)
                 Spacer()
@@ -323,10 +362,12 @@ struct ScannerView: View {
             }
             if let last = model.lastCard {
                 HStack {
-                    Text("Last scanned: \(last) × \(model.qty(last))").bold().lineLimit(1)
+                    Text("Last scanned: \(last)\(model.lastFoil ? " ✦" : "") × \(model.qty(last, foil: model.lastFoil))").bold().lineLimit(1)
                     Spacer()
                     Button("−") { model.bumpLast(-1) }.keyboardShortcut(.downArrow, modifiers: [])
                     Button("+") { model.bumpLast(1) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button(model.lastFoil ? "Normal (F)" : "Foil (F)") { model.toggleLastFoil() }
+                        .keyboardShortcut("f", modifiers: [])
                 }
                 // The same with the + and − keys. Hidden: one shortcut per button.
                 Group {
@@ -335,7 +376,7 @@ struct ScannerView: View {
                     Button("") { model.bumpLast(-1) }.keyboardShortcut("-", modifiers: [])
                 }
                 .frame(width: 0, height: 0).opacity(0)
-                Text("More copies of it? ↑ adds one, ↓ removes one.").font(.caption2).foregroundStyle(.secondary)
+                Text("More copies of it? ↑ adds one, ↓ removes one. F: it's a foil (or not).").font(.caption2).foregroundStyle(.secondary)
             }
             if model.waitingForRemoval {
                 Text("Already on the list. Take it away for a moment to scan it again, or press ↑ for another copy.")
@@ -350,9 +391,11 @@ struct ScannerView: View {
                     HStack {
                         Text("\(c.qty)").monospacedDigit().frame(width: 26, alignment: .trailing)
                         Text(c.card)
+                        if c.foil { Text("✦ Foil").font(.caption).foregroundStyle(.purple) }
                         Spacer()
-                        Button("−") { model.adjust(c.card, by: -1) }.buttonStyle(.borderless)
-                        Button("+") { model.adjust(c.card, by: 1) }.buttonStyle(.borderless)
+                        Button(c.foil ? "Normal" : "Foil") { model.toggleFoil(c) }.buttonStyle(.borderless).font(.caption)
+                        Button("−") { model.adjust(c.card, by: -1, foil: c.foil) }.buttonStyle(.borderless)
+                        Button("+") { model.adjust(c.card, by: 1, foil: c.foil) }.buttonStyle(.borderless)
                     }
                 }
             }

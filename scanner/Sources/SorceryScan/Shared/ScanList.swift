@@ -4,38 +4,52 @@
 import Foundation
 
 struct ScannedCard: Identifiable, Equatable {
-    var id: String { card }
+    var id: String { foil ? "\(card)|foil" : card }
     let card: String
     var qty: Int
+    /// Marked by hand: the camera can't tell foil from normal.
+    var foil = false
+
+    /// "2 Blink" or "2 Blink (Foil)". sorcery-mcp's list parser drops a trailing "(…)", so a
+    /// pasted foil line counts as the card.
+    var line: String { "\(qty) \(card)\(foil ? " (Foil)" : "")" }
 }
 
 struct ScanList: Equatable {
-    /// In scan order.
+    /// In scan order. Normal and foil copies of a card are separate lines.
     private(set) var entries: [ScannedCard] = []
 
     var total: Int { entries.reduce(0) { $0 + $1.qty } }
     var isEmpty: Bool { entries.isEmpty }
 
-    func qty(_ card: String) -> Int {
-        entries.first { $0.card == card }?.qty ?? 0
+    func qty(_ card: String, foil: Bool = false) -> Int {
+        entries.first { $0.card == card && $0.foil == foil }?.qty ?? 0
     }
 
-    /// Changes a card's count; at 0 the line goes away.
-    mutating func change(_ card: String, by delta: Int) {
-        if let i = entries.firstIndex(where: { $0.card == card }) {
+    /// Changes a line's count; at 0 the line goes away.
+    mutating func change(_ card: String, by delta: Int, foil: Bool = false) {
+        if let i = entries.firstIndex(where: { $0.card == card && $0.foil == foil }) {
             entries[i].qty += delta
             if entries[i].qty <= 0 { entries.remove(at: i) }
         } else if delta > 0 {
-            entries.append(ScannedCard(card: card, qty: delta))
+            entries.append(ScannedCard(card: card, qty: delta, foil: foil))
         }
     }
 
-    mutating func remove(_ card: String) {
-        entries.removeAll { $0.card == card }
+    mutating func remove(_ card: String, foil: Bool = false) {
+        entries.removeAll { $0.card == card && $0.foil == foil }
     }
 
-    /// "N Name" lines in scan order: pastes into Claude, a deck site or sorcery-entry's lists.
-    var text: String { entries.map { "\($0.qty) \($0.card)" }.joined(separator: "\n") }
+    /// Moves `count` copies between normal and foil (all of them when nil).
+    mutating func switchFinish(_ card: String, from foil: Bool, count: Int? = nil) {
+        let n = min(count ?? .max, qty(card, foil: foil))
+        guard n > 0 else { return }
+        change(card, by: -n, foil: foil)
+        change(card, by: n, foil: !foil)
+    }
+
+    /// Lines in scan order: pastes into Claude, a deck site or sorcery-entry's lists.
+    var text: String { entries.map(\.line).joined(separator: "\n") }
 
     init() {}
 
@@ -43,9 +57,11 @@ struct ScanList: Equatable {
     init(text: String) {
         for line in text.split(separator: "\n") {
             let parts = line.split(separator: " ", maxSplits: 1)
-            if parts.count == 2, let n = Int(parts[0]), n > 0 {
-                change(String(parts[1]), by: n)
-            }
+            guard parts.count == 2, let n = Int(parts[0]), n > 0 else { continue }
+            var name = String(parts[1])
+            let foil = name.hasSuffix(" (Foil)")
+            if foil { name.removeLast(" (Foil)".count) }
+            change(name, by: n, foil: foil)
         }
     }
 

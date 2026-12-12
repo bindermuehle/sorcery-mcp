@@ -1,5 +1,5 @@
 // sorcery-scan: recognise Sorcery cards with the camera and add them to the collection.
-//   sorcery-scan fetch          download reference images (once, ~150 MB)
+//   sorcery-scan fetch          download the card database and reference images (~180 MB)
 //   sorcery-scan index [dir]    fingerprint the reference images; also save the index to dir
 //                               (scanner/index, to ship it with the app)
 //   sorcery-scan match <image>  recognise the card in a photo
@@ -21,7 +21,12 @@ func runCommand(_ args: [String]) async -> Int32 {
             return r.failed.isEmpty ? 0 : 1
         case "index":
             let index = try FingerprintIndex.build { print($0) }
-            if args.count > 1 { try index.save(to: URL(fileURLWithPath: args[1])) }
+            if args.count > 1 {
+                // Ship the card database the index was built from with it.
+                let dir = URL(fileURLWithPath: args[1])
+                try index.save(to: dir)
+                try CardDatabase.load().save(to: dir.appendingPathComponent(CardDatabase.fileName))
+            }
             print("Fingerprinted \(index.count) artworks of \(Set(index.meta.cards).count) cards (\(index.meta.dim) values each)")
             return 0
         case "match":

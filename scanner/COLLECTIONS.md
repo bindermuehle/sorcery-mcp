@@ -5,11 +5,18 @@ The Mac scanner and the iPhone app (Sorcery Check) can work with different colle
 | Kind | Mac scanner | iPhone app |
 |---|---|---|
 | sorcery-mcp | Reads and writes the sorcery-mcp database on the Mac | Reads sorcery-mcp's copy in `iCloud Drive/Sorcery`; added cards go to `Sorcery/Inbox`, and Claude's `import_phone_scans` adds them on the Mac |
+| sorcery-db | Downloads its collection export; books per printing | Same, live, with the last download kept for offline use |
 | Web service | Asks and adds over HTTP | Asks and adds over HTTP, live (the phone must reach the service, e.g. VPN on) |
 
 ## sorcery-db
 
-sorcery-db offers the web interface below once its pull request for it is merged and deployed: then choose "Web service" with `http://10.8.0.1:5180/api/collection` (over WireGuard).
+sorcery-db through its existing API, nothing changes there. Choose "sorcery-db" with its address, e.g. `http://10.8.0.1:5180` (over WireGuard).
+
+- Status: the apps download `GET /api/export` (the collection as CSV, one line per printing with its official slug) and keep it, so they also work offline with the last copy. The card database shipped with the apps (`index/cards.json`) maps printing slugs to cards and gives the copy limit. The status shows copies per finish and whether that is a playset.
+- Not available: sorcery-db's decks and wants (its API doesn't offer them), so no "Need N more for <deck>"; and prices.
+- Adding: the apps pick the printing as sorcery-db's quick entry does without a set (the newest booster printing; the foil one for lines marked foil) and book it with `POST /api/bestand { printing, delta }`, one request per card. If one fails, the message lists the cards booked before it.
+
+`SORCERY_DB_TEST_URL=http://127.0.0.1:5180 swift test --filter SorceryDBTests` runs a test against a running sorcery-db (it books one foil Wyvern).
 
 ## Other collections
 
@@ -56,9 +63,11 @@ The layers cards can be added to, the first is the default: `["owned", "ordered"
 Adds scanned cards. Body:
 
 ```json
-{ "layer": "owned", "cards": [{ "card": "Blink", "qty": 2 }, { "card": "Wyvern", "qty": 1 }] }
+{ "layer": "owned", "cards": [{ "card": "Blink", "qty": 2 }, { "card": "Wyvern", "qty": 1, "foil": true }] }
 ```
+
+`foil` is only sent for copies marked as foil (the camera can't tell); a service without finishes can ignore it.
 
 Answer `200` with `{ "added": 3 }`, optionally with `"message": "…"` to show instead of the apps' own. All or nothing: on any error answer non-2xx with a short text; the apps show it and keep the cards on their list.
 
-The apps send card names only. A collection that tracks printings (set, foil) chooses one itself, e.g. the newest booster printing.
+The apps send card names only, and whether a copy is foil. A collection that tracks printings chooses one itself, e.g. the newest booster printing.

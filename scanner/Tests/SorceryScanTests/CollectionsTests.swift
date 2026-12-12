@@ -6,6 +6,8 @@ final class FakeServer: URLProtocol {
     static var routes: [String: (Int, String)] = [:]
     static var received: [URLRequest] = []
     static var bodies: [Data] = []
+    /// Answer 500 to every request after this many.
+    static var failAfter: Int?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -27,7 +29,8 @@ final class FakeServer: URLProtocol {
             Self.bodies.append(request.httpBody ?? Data())
         }
         let key = "\(request.httpMethod ?? "GET") \(request.url!.path)"
-        let (code, body) = Self.routes[key] ?? (404, "not found")
+        var (code, body) = Self.routes[key] ?? (404, "not found")
+        if let n = Self.failAfter, Self.received.count > n { (code, body) = (500, "kaputt") }
         let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -88,11 +91,13 @@ final class CollectionsTests: XCTestCase {
         FakeServer.routes["POST /api/collection/add"] = (200, #"{"added": 3}"#)
         var list = ScanList()
         list.change("Blink", by: 2)
-        list.change("Wyvern", by: 1)
+        list.change("Wyvern", by: 1, foil: true)
         let message = try await web.add(list.entries, layer: "owned")
         XCTAssertEqual(message, "Added 3 cards to owned in 10.8.0.1.")
         let sent = try JSONDecoder().decode(WebAddRequest.self, from: FakeServer.bodies[0])
-        XCTAssertEqual(sent, WebAddRequest(layer: "owned", cards: [.init(card: "Blink", qty: 2), .init(card: "Wyvern", qty: 1)]))
+        XCTAssertEqual(sent, WebAddRequest(layer: "owned", cards: [.init(card: "Blink", qty: 2), .init(card: "Wyvern", qty: 1, foil: true)]))
+        // "foil" is left out for normal copies, so services that don't know it aren't bothered.
+        XCTAssertFalse(String(decoding: FakeServer.bodies[0], as: UTF8.self).contains("\"foil\":false"))
         XCTAssertEqual(FakeServer.received[0].value(forHTTPHeaderField: "Content-Type"), "application/json")
     }
 
@@ -108,11 +113,12 @@ final class CollectionsTests: XCTestCase {
     }
 
     func testSettingsOfARemovedKindFallBack() throws {
-        // A version that also had "sorcery-db" (sorcery-db's MCP server) may have saved this.
-        let old = Data(#"{"kind": "sorcery-db", "sorceryDBURL": "http://10.8.0.1:5180/mcp", "webURL": "http://x/api"}"#.utf8)
+        // A kind this version doesn't have, and a setting that didn't exist yet (sorceryDBURL).
+        let old = Data(#"{"kind": "sorcery-something", "webURL": "http://x/api"}"#.utf8)
         let config = try JSONDecoder().decode(CollectionConfig.self, from: old)
         XCTAssertEqual(config.kind, .sorceryMCP)
         XCTAssertEqual(config.webURL, "http://x/api")
+        XCTAssertEqual(config.sorceryDBURL, "http://10.8.0.1:5180")
     }
 
     /// Against a running web collection, e.g. sorcery-db with its scanner interface:

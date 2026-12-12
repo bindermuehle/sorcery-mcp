@@ -34,7 +34,7 @@ open "Sorcery Scanner.app"
 
 `build-app.sh` builds for your Mac; `./build-app.sh --universal` builds for Apple Silicon and Intel. An app you build yourself is not blocked by macOS.
 
-Nothing has to be downloaded: the fingerprints of all cards are in `index/` and go into the app.
+Nothing has to be downloaded: the fingerprints of all cards and the official card database (`index/cards.json`: official slugs, type, rarity, printings) are in `index/` and go into the app.
 
 ## First start
 
@@ -53,10 +53,13 @@ Keys:
 |---|---|
 | Space | add the shown card to the list |
 | ↑ / ↓ (or + / −) | one more / one less of the last scanned card, for several copies of a card |
+| F | the last scanned copy is a foil (press again: normal) |
 | 1, 2, 3 | when the scanner is unsure, add one of its three guesses |
 | ⌘Z | undo the last change to the list |
 
-The − and + in each line of the list fix a count. The list is saved after every change and is still there after quitting.
+The − and + in each line of the list fix a count; "Foil"/"Normal" switches the whole line.
+
+Foils: the camera can't tell a foil from a normal copy. Mark them by hand: F for the last scanned copy, or turn on "Scanning foils" for a batch of foils. Foil copies are separate lines, `2 Blink (Foil)` as text. sorcery-db books the foil printing for them; sorcery-mcp has no finishes and counts them as copies of the card. The list is saved after every change and is still there after quitting.
 
 When the list is complete:
 
@@ -80,7 +83,7 @@ Install on your own iPhone (a free Apple ID is enough; the app then runs for 7 d
 
 In the app, tap "Sorcery folder" once and choose `iCloud Drive → Sorcery` (the folder, not the file inside: the app also writes to it). The app reads the collection again every time you open it; the top bar shows how old it is. Without network it uses the last copy.
 
-The last recognised card stays on screen after you take it away. If the app is unsure, tap the right one of its three guesses.
+The last recognised card stays on screen after you take it away. If the app is unsure, tap the right one of its three guesses. "✦ Scanning foils" marks new scans as foil; in the list, swipe a line to the right to switch it between foil and normal.
 
 Every recognised card also goes on a list ("Scanned" in the top bar), with what the collection says about it. The same card counts again only after it was out of view for a moment; − and + fix counts. From the list:
 
@@ -102,7 +105,7 @@ On 2000 synthetic test photos: 84–87% recognised, 0 wrong, the rest unsure. Re
 
 ## Collections
 
-Both apps can use sorcery-mcp or any collection app that offers a small web interface, e.g. sorcery-db. Choose it in the app (Mac: "Change…" next to "Collection"; iPhone: the gear). The interface and how to add more kinds of collections: [COLLECTIONS.md](COLLECTIONS.md).
+Both apps can use sorcery-mcp, sorcery-db (through its existing API: collection export and booking), or any collection app that offers a small web interface. Choose it in the app (Mac: "Change…" next to "Collection"; iPhone: the gear). The interface and how to add more kinds of collections: [COLLECTIONS.md](COLLECTIONS.md).
 
 ## Command line
 

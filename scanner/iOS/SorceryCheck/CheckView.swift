@@ -87,10 +87,10 @@ struct CheckView: View {
 
     var topBar: some View {
         HStack {
-            if model.config.kind != .sorceryMCP, model.hasCollection {
+            if model.config.kind == .web, model.hasCollection {
                 Text("Live: \(model.collectionTitle)").font(.caption)
             } else if let date = model.collectionDate, model.hasCollection {
-                Text("Collection of \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption)
+                Text("\(model.collectionTitle) of \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption)
             } else {
                 Text("No collection yet").font(.caption)
             }
@@ -119,6 +119,7 @@ struct CheckView: View {
                     }
                 }
             }
+            Toggle("✦ Scanning foils", isOn: $model.foilMode).font(.callout).tint(.purple)
             if let card = model.shownCard {
                 Text(card).font(.title2.bold())
                 if let s = model.status {
@@ -182,7 +183,10 @@ struct ScannedListView: View {
                 ForEach(model.list.entries.reversed()) { e in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(e.qty)  \(e.card)")
+                            HStack(spacing: 6) {
+                                Text("\(e.qty)  \(e.card)")
+                                if e.foil { Text("✦ Foil").font(.caption).foregroundStyle(.purple) }
+                            }
                             if let s = model.status(for: e.card) {
                                 Text(s.headline).font(.caption).foregroundStyle(color(s.verdict))
                             }
@@ -190,10 +194,13 @@ struct ScannedListView: View {
                         // A web service answers in a moment; ask once per card.
                         .task { if model.status(for: e.card) == nil { model.refreshStatus(e.card) } }
                         Spacer()
-                        Button("−") { model.adjust(e.card, by: -1) }.buttonStyle(.borderless)
-                        Button("+") { model.adjust(e.card, by: 1) }.buttonStyle(.borderless)
+                        Button("−") { model.adjust(e.card, by: -1, foil: e.foil) }.buttonStyle(.borderless)
+                        Button("+") { model.adjust(e.card, by: 1, foil: e.foil) }.buttonStyle(.borderless)
                     }
-                    .swipeActions { Button("Delete", role: .destructive) { model.remove(e.card) } }
+                    .swipeActions { Button("Delete", role: .destructive) { model.remove(e.card, foil: e.foil) } }
+                    .swipeActions(edge: .leading) {
+                        Button(e.foil ? "Normal" : "Foil") { model.toggleFoil(e) }.tint(.purple)
+                    }
                 }
             }
             .navigationTitle("Scanned: \(model.list.total)")
@@ -257,7 +264,7 @@ struct SendView: View {
                     Text("Cards you don't have at all, or that a deck or list still misses copies of.")
                 }
                 Section("\(cards.reduce(0) { $0 + $1.qty }) cards") {
-                    ForEach(cards) { Text("\($0.qty)  \($0.card)") }
+                    ForEach(cards) { Text($0.line) }
                 }
                 Section {
                     Button(model.config.kind != .sorceryMCP ? "Add to \(model.collectionTitle)" : "Send to the Mac") {

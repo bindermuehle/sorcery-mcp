@@ -1,0 +1,146 @@
+// sorcery-db through its existing API, no changes there:
+// - GET  {base}/api/export   the collection as CSV: set,karte,finish,produkt,printing,anzahl
+// - POST {base}/api/bestand  { printing, delta } books one printing
+// Both use official printing slugs; the card database (CardDatabase) maps them to cards and picks
+// the printing to book. sorcery-db's decks and wants aren't available this way, so the status
+// says how many copies there are and whether that is a playset, not which deck needs the card.
+
+import Foundation
+
+final class SorceryDBCollection: CardCollection {
+    let base: URL
+    private let cards: CardDatabase
+    private let session: URLSession
+    /// Copies per printing slug, from the last export.
+    private(set) var stock: [String: Int] = [:]
+    private(set) var asOf: Date?
+    /// The last export is kept on disk, so the apps also work offline.
+    private let cacheURL: URL
+
+    init(base: URL, cards: CardDatabase, session: URLSession? = nil, cacheURL: URL? = nil) {
+        self.base = base
+        self.cards = cards
+        let config = URLSessionConfiguration.ephemeral
+        // The server is behind a VPN: fail fast when it isn't reachable.
+        config.timeoutIntervalForRequest = 8
+        self.session = session ?? URLSession(configuration: config)
+        self.cacheURL = cacheURL ?? dataDirectory().appendingPathComponent("sorcery-db-export.csv")
+        if let text = try? String(contentsOf: self.cacheURL, encoding: .utf8) {
+            stock = Self.stock(fromCSV: text)
+            asOf = (try? self.cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }
+    }
+
+    var title: String { "sorcery-db" }
+
+    /// sorcery-db has no layers: everything goes into its collection. Each line's finish picks
+    /// the normal or foil printing.
+    func layers() async throws -> [String] { ["Sammlung"] }
+
+    private func fail(_ error: Error) -> StoreError {
+        StoreError(description: "\(base.host ?? "sorcery-db") not reachable (VPN on?): \(error.localizedDescription)")
+    }
+
+    /// Downloads the collection again. On failure the last export stays in use.
+    func refresh() async throws {
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await session.data(from: base.appendingPathComponent("api/export"))
+        } catch {
+            throw fail(error)
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8), text.hasPrefix("set,") else {
+            throw StoreError(description: "sorcery-db's export answered \(code), not with the expected CSV")
+        }
+        stock = Self.stock(fromCSV: text)
+        asOf = Date()
+        try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text.write(to: cacheURL, atomically: true, encoding: .utf8)
+    }
+
+    func status(_ card: String) async throws -> CardStatus? {
+        guard let info = cards.card(named: card) else { return nil }
+        if asOf == nil { try await refresh() }
+        var perFinish: [String: Int] = [:]
+        for p in info.printings {
+            if let n = stock[p.slug], n > 0 { perFinish[p.finish, default: 0] += n }
+        }
+        let holdings = ["Standard", "Foil", "Rainbow"].compactMap { f in perFinish[f].map { (f, $0) } }
+        return CardStatus(card: info.name, holdings: holdings, limit: info.limit, needs: [], price: nil)
+    }
+
+    /// One booking per card; sorcery-db's API has no booking of a whole list. If one fails, the
+    /// error says which cards were booked before it.
+    func add(_ scanned: [ScannedCard], layer: String) async throws -> String {
+        var plan: [(card: String, printing: String, qty: Int)] = []
+        for s in scanned {
+            guard let info = cards.card(named: s.card), let p = info.defaultPrinting(foil: s.foil) else {
+                throw StoreError(description: "\(s.card) is not in the card database; nothing was booked.")
+            }
+            plan.append((s.foil ? "\(info.name) (Foil)" : info.name, p.slug, s.qty))
+        }
+        var booked: [String] = []
+        for item in plan {
+            var request = URLRequest(url: base.appendingPathComponent("api/bestand"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["printing": item.printing, "delta": item.qty])
+            let note = booked.isEmpty ? "Nothing was booked." : "Already booked: \(booked.joined(separator: ", "))."
+            let data: Data, response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                throw StoreError(description: "\(fail(error).description) \(note)")
+            }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                let body = String(data: data.prefix(200), encoding: .utf8) ?? ""
+                throw StoreError(description: "sorcery-db refused \(item.card) (\(code): \(body)). \(note)")
+            }
+            booked.append("\(item.qty) \(item.card)")
+        }
+        try? await refresh()
+        let total = plan.reduce(0) { $0 + $1.qty }
+        let foils = scanned.filter(\.foil).reduce(0) { $0 + $1.qty }
+        return "Added \(total) cards to sorcery-db" + (foils > 0 ? " (\(foils) foil)." : ".")
+    }
+
+    /// Copies per printing slug from the export. Fields may be quoted ("…", with "" for a quote).
+    static func stock(fromCSV text: String) -> [String: Int] {
+        var lines = text.split(whereSeparator: \.isNewline).map { csvFields(String($0)) }
+        guard !lines.isEmpty else { return [:] }
+        let head = lines.removeFirst()
+        guard let slugColumn = head.firstIndex(of: "printing"), let countColumn = head.firstIndex(of: "anzahl") else { return [:] }
+        var out: [String: Int] = [:]
+        for f in lines where f.count > max(slugColumn, countColumn) {
+            if let n = Int(f[countColumn]) { out[f[slugColumn], default: 0] += n }
+        }
+        return out
+    }
+
+    static func csvFields(_ line: String) -> [String] {
+        var fields: [String] = []
+        var field = ""
+        var quoted = false
+        var chars = Array(line)[...]
+        while let c = chars.popFirst() {
+            if quoted {
+                if c == "\"" {
+                    if chars.first == "\"" { field.append("\""); chars.removeFirst() } else { quoted = false }
+                } else {
+                    field.append(c)
+                }
+            } else if c == "\"" {
+                quoted = true
+            } else if c == "," {
+                fields.append(field)
+                field = ""
+            } else {
+                field.append(c)
+            }
+        }
+        fields.append(field)
+        return fields
+    }
+}

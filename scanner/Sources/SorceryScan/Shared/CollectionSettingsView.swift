@@ -19,6 +19,16 @@ struct CollectionSettingsView: View {
             switch config.kind {
             case .sorceryMCP:
                 Text(localDescription).font(.caption).foregroundStyle(.secondary)
+            case .sorceryDB:
+                TextField("URL", text: $config.sorceryDBURL, prompt: Text("http://10.8.0.1:5180"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                Text("sorcery-db's address, over WireGuard. Shows how many copies there are and books scanned cards; sorcery-db's decks and wants aren't available.")
+                    .font(.caption).foregroundStyle(.secondary)
+                testButton
             case .web:
                 TextField("URL", text: $config.webURL, prompt: Text("http://10.8.0.1:5180/api/collection"))
                     .autocorrectionDisabled()
@@ -60,7 +70,12 @@ struct CollectionSettingsView: View {
         testing = true
         Task {
             do {
-                testResult = "Connected. Layers: \(try await collection.layers().joined(separator: ", "))"
+                if let db = collection as? SorceryDBCollection {
+                    try await db.refresh()
+                    testResult = "Connected: \(db.stock.count) printings in the collection."
+                } else {
+                    testResult = "Connected. Layers: \(try await collection.layers().joined(separator: ", "))"
+                }
             } catch {
                 testResult = "\(error)"
             }

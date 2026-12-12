@@ -1,13 +1,14 @@
 // Where the scanned cards' collection lives:
 // - sorcery-mcp: the SQLite database (on the Mac) or its iCloud Drive copy (on the iPhone)
-// - web: any collection app offering the small JSON interface in scanner/COLLECTIONS.md,
-//   e.g. sorcery-db
+// - sorcery-db: through its existing API, CSV export and booking per printing (SorceryDB.swift)
+// - web: any collection app offering the small JSON interface in scanner/COLLECTIONS.md
 // More kinds get a case in CollectionKind and a type conforming to CardCollection.
 
 import Foundation
 
 enum CollectionKind: String, Codable, CaseIterable, Identifiable {
     case sorceryMCP = "sorcery-mcp"
+    case sorceryDB = "sorcery-db"
     case web
 
     var id: String { rawValue }
@@ -15,6 +16,7 @@ enum CollectionKind: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .sorceryMCP: return "sorcery-mcp"
+        case .sorceryDB: return "sorcery-db"
         case .web: return "Web service"
         }
     }
@@ -25,12 +27,15 @@ struct CollectionConfig: Codable, Equatable {
     var kind: CollectionKind = .sorceryMCP
     /// Base URL of a web collection, e.g. http://10.8.0.1:5180/api/collection
     var webURL: String = ""
+    /// sorcery-db's address, without a path.
+    var sorceryDBURL: String = "http://10.8.0.1:5180"
 
     static let defaultsKey = "collectionConfig"
 
-    init(kind: CollectionKind = .sorceryMCP, webURL: String = "") {
+    init(kind: CollectionKind = .sorceryMCP, webURL: String = "", sorceryDBURL: String = "http://10.8.0.1:5180") {
         self.kind = kind
         self.webURL = webURL
+        self.sorceryDBURL = sorceryDBURL
     }
 
     /// Settings saved by another version may lack fields or name a kind this one doesn't have:
@@ -40,6 +45,7 @@ struct CollectionConfig: Codable, Equatable {
         let d = CollectionConfig()
         kind = (try? c.decodeIfPresent(CollectionKind.self, forKey: .kind)) ?? d.kind
         webURL = try c.decodeIfPresent(String.self, forKey: .webURL) ?? d.webURL
+        sorceryDBURL = try c.decodeIfPresent(String.self, forKey: .sorceryDBURL) ?? d.sorceryDBURL
     }
 
     static func load(_ defaults: UserDefaults = .standard) -> CollectionConfig {
@@ -55,11 +61,13 @@ struct CollectionConfig: Codable, Equatable {
 
     /// The web URL, if it is a usable http(s) URL.
     var webBase: URL? { Self.httpURL(webURL) }
+    var sorceryDBBase: URL? { Self.httpURL(sorceryDBURL) }
 
     /// The URL the chosen kind needs is set and usable.
     var isComplete: Bool {
         switch kind {
         case .sorceryMCP: return true
+        case .sorceryDB: return sorceryDBBase != nil
         case .web: return webBase != nil
         }
     }
@@ -75,6 +83,9 @@ struct CollectionConfig: Codable, Equatable {
     func remoteCollection() -> CardCollection? {
         switch kind {
         case .sorceryMCP: return nil
+        case .sorceryDB:
+            guard let base = sorceryDBBase, let cards = try? CardDatabase.load() else { return nil }
+            return SorceryDBCollection(base: base, cards: cards)
         case .web: return webBase.map { WebCollection(base: $0) }
         }
     }
@@ -89,6 +100,15 @@ protocol CardCollection: AnyObject {
     func status(_ card: String) async throws -> CardStatus?
     /// Adds the cards; returns a message for the screen.
     func add(_ cards: [ScannedCard], layer: String) async throws -> String
+    /// Loads the collection again where it is kept locally (sorcery-db's export).
+    func refresh() async throws
+    /// When the local copy was loaded; nil when the collection is asked live.
+    var asOf: Date? { get }
+}
+
+extension CardCollection {
+    func refresh() async throws {}
+    var asOf: Date? { nil }
 }
 
 // MARK: - web
@@ -120,6 +140,8 @@ struct WebAddRequest: Codable, Equatable {
     struct Card: Codable, Equatable {
         let card: String
         let qty: Int
+        /// Only sent for foil copies; optional in the interface.
+        var foil: Bool? = nil
     }
     let layer: String
     let cards: [Card]
@@ -187,7 +209,9 @@ final class WebCollection: CardCollection {
         var request = URLRequest(url: endpoint("add"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(WebAddRequest(layer: layer, cards: cards.map { .init(card: $0.card, qty: $0.qty) }))
+        request.httpBody = try JSONEncoder().encode(WebAddRequest(layer: layer, cards: cards.map {
+            .init(card: $0.card, qty: $0.qty, foil: $0.foil ? true : nil)
+        }))
         let (data, code) = try await fetch(request)
         try check(code, data)
         let answer = try JSONDecoder().decode(WebAddResponse.self, from: data)
@@ -212,6 +236,7 @@ final class LibraryCollection: CardCollection {
         try store.cardInfo(card) == nil && store.holdings(card).isEmpty ? nil : store.status(card)
     }
 
+    /// sorcery-mcp has no finishes: foil copies count as copies of the card.
     func add(_ cards: [ScannedCard], layer: String) async throws -> String {
         try store.addAll(cards.map { ($0.card, $0.qty) }, layer: layer)
         var message = "Added \(cards.reduce(0) { $0 + $1.qty }) cards to \(layer)."

@@ -44,44 +44,21 @@ func driveIndex() async throws -> [String: String] {
     return index
 }
 
-/// All printings from the official card API. The slug is also the image's file name in the
-/// Drive folder. Saved next to the images, for `index`.
-func apiPrintings() async throws -> [Printing] {
+/// The official card database, downloaded from the card API.
+func downloadCardDatabase() async throws -> CardDatabase {
     let (data, response) = try await URLSession.shared.data(from: URL(string: "https://api.sorcerytcg.com/api/cards")!)
     guard (response as? HTTPURLResponse)?.statusCode == 200,
           let cards = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
     else { throw StoreError(description: "card API did not return a card list") }
-    var out: [Printing] = []
-    for card in cards {
-        guard let name = card["name"] as? String else { continue }
-        for p in card["printings"] as? [[String: Any]] ?? [] {
-            guard let slug = p["slug"] as? String, isSafeSlug(slug) else { continue }
-            let meta = p["meta"] as? [String: Any] ?? [:]
-            out.append(Printing(
-                slug: slug, card: name,
-                set: (p["set"] as? [String: Any])?["name"] as? String ?? "",
-                finish: meta["finish"] as? String ?? "",
-                product: meta["product"] as? String ?? ""
-            ))
+    return CardDatabase.fromAPI(cards)
+}
+
+extension CardDatabase {
+    /// Every printing with its card's name, for the image download and the index.
+    var allPrintings: [Printing] {
+        cards.flatMap { c in
+            c.printings.map { Printing(slug: $0.slug, card: c.name, set: $0.setName, finish: $0.finish, product: $0.product) }
         }
-    }
-    return out
-}
-
-var printingsURL: URL { dataDirectory().appendingPathComponent("printings.tsv") }
-
-func savePrintings(_ printings: [Printing]) throws {
-    let lines = printings.map { [$0.slug, $0.card, $0.set, $0.finish, $0.product].joined(separator: "\t") }
-    try (lines.joined(separator: "\n") + "\n").write(to: printingsURL, atomically: true, encoding: .utf8)
-}
-
-func loadPrintings() throws -> [Printing] {
-    guard let text = try? String(contentsOf: printingsURL, encoding: .utf8) else {
-        throw StoreError(description: "no card list yet. Run: sorcery-scan fetch")
-    }
-    return text.split(separator: "\n").compactMap { line in
-        let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-        return f.count == 5 && isSafeSlug(f[0]) ? Printing(slug: f[0], card: f[1], set: f[2], finish: f[3], product: f[4]) : nil
     }
 }
 
@@ -122,9 +99,9 @@ struct FetchResult {
 /// Downloads missing reference images.
 func fetchImages(log: @escaping (String) -> Void) async throws -> FetchResult {
     try FileManager.default.createDirectory(at: imageDirectory(), withIntermediateDirectories: true)
-    let all = try await apiPrintings()
-    try savePrintings(all)
-    let wanted = referencePrintings(all)
+    let cards = try await downloadCardDatabase()
+    try cards.save(to: dataDirectory().appendingPathComponent(CardDatabase.fileName))
+    let wanted = referencePrintings(cards.allPrintings)
     let index = try await driveIndex()
     var result = FetchResult()
     result.noImage = wanted.filter { index[$0.slug] == nil }.map(\.slug)

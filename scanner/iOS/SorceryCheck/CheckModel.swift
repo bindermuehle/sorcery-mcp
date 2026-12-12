@@ -25,6 +25,8 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     @Published var list = ScanList.load()
     @Published var showingList = false
     @Published var showingSettings = false
+    /// New scans are foil copies; the camera can't tell foil from normal.
+    @Published var foilMode = false
     @Published var config = CollectionConfig.load()
     /// Cards can be added: a web service, or the Sorcery folder (not only the file) was chosen.
     @Published var canSend = false
@@ -95,12 +97,13 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         statuses = [:]
         problem = nil
         switch config.kind {
-        case .web:
+        case .web, .sorceryDB:
             collection = config.remoteCollection()
             hasCollection = collection != nil
             canSend = collection != nil
-            collectionDate = nil
+            collectionDate = collection?.asOf
             if collection == nil { problem = "Set the URL in Collection settings (gear)." }
+            refreshRemote()
         case .sorceryMCP:
             copyChosenFile()
             openLocalCopy()
@@ -168,6 +171,24 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
     }
 
+    /// sorcery-db: download the export again; the statuses follow. Offline the last one stays.
+    private func refreshRemote() {
+        guard let collection else { return }
+        Task { @MainActor in
+            do {
+                try await collection.refresh()
+            } catch {
+                problem = "\(error)" + (collection.asOf != nil ? " Showing the last copy." : "")
+            }
+            collectionDate = collection.asOf
+            // Ask again for every card on screen or in the list. Not emptying `statuses`: the list
+            // asked while the download ran and wouldn't ask again.
+            var cards = Set(statuses.keys).union(list.entries.map(\.card))
+            if let card = shownCard { cards.insert(card) }
+            for card in cards { refreshStatus(card) }
+        }
+    }
+
     private func loadLayers() {
         guard let collection else { return }
         Task { @MainActor in
@@ -208,18 +229,24 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     private func addToList(_ card: String) {
-        list.change(card, by: 1)
+        list.change(card, by: 1, foil: foilMode)
         list.save()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    func adjust(_ card: String, by delta: Int) {
-        list.change(card, by: delta)
+    func adjust(_ card: String, by delta: Int, foil: Bool = false) {
+        list.change(card, by: delta, foil: foil)
         list.save()
     }
 
-    func remove(_ card: String) {
-        list.remove(card)
+    func remove(_ card: String, foil: Bool = false) {
+        list.remove(card, foil: foil)
+        list.save()
+    }
+
+    /// The whole line switches between normal and foil.
+    func toggleFoil(_ entry: ScannedCard) {
+        list.switchFinish(entry.card, from: entry.foil)
         list.save()
     }
 
@@ -244,7 +271,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         guard let collection else { return "No collection set up." }
         do {
             let message = try await collection.add(cards, layer: layer)
-            for c in cards { list.remove(c.card) }
+            for c in cards { list.remove(c.card, foil: c.foil) }
             list.save()
             for c in cards { statuses[c.card] = nil }
             return message

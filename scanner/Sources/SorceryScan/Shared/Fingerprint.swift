@@ -83,7 +83,7 @@ struct FingerprintIndex {
 
     /// Fingerprints every downloaded reference image.
     static func build(log: (String) -> Void) throws -> FingerprintIndex {
-        let refs = referencePrintings(try loadPrintings()).filter {
+        let refs = referencePrintings(try CardDatabase.load().allPrintings).filter {
             FileManager.default.fileExists(atPath: imageURL($0.slug).path)
         }
         if refs.isEmpty { throw StoreError(description: "no reference images. Run: sorcery-scan fetch") }
