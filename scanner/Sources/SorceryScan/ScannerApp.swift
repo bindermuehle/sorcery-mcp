@@ -222,6 +222,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             try store.addAll(scanned.map { ($0.card, $0.qty) }, layer: layer)
             status = "Added \(total) cards to \(layer). The list is empty again."
             clear()
+            // The iPhone app reads this copy. A failure doesn't undo the adding.
+            if let copy = defaultExportPath() {
+                do { try store.exportSnapshot(to: copy) } catch { status += " Copy for the iPhone not written: \(error)" }
+            }
         } catch {
             status = "Not added: \(error)"
         }

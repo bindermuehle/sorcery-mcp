@@ -36,7 +36,9 @@ Type part of a name (`app wiz`, `aw`, `pudge`), pick with ↑ ↓, press Enter. 
 
 ## Scanning cards with the camera (macOS)
 
-`scanner/` is a Mac app that recognises Sorcery cards with a camera (best with an iPhone via Continuity Camera) and collects them in a list, to add to a layer or copy as text. It works without sorcery-mcp too. Download, build and usage: [scanner/README.md](scanner/README.md).
+`scanner/` is a Mac app that recognises Sorcery cards with a camera (best with an iPhone via Continuity Camera) and collects them in a list, to add to a layer or copy as text. It works without sorcery-mcp too. The iPhone app in `scanner/iOS/` shows for a card in front of the camera whether your collection has enough of it. Download, build and usage: [scanner/README.md](scanner/README.md).
+
+For the iPhone app, sorcery-mcp and sorcery-entry write a copy of the database to `iCloud Drive/Sorcery/sorcery-collection.db` after every change (`SORCERY_EXPORT=off` turns this off).
 
 ## License
 

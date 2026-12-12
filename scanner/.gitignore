@@ -1,2 +1,4 @@
 .build/
 *.app
+xcuserdata/
+.DS_Store

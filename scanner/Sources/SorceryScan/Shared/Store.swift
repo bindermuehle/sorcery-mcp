@@ -33,6 +33,21 @@ struct Printing {
     let product: String
 }
 
+#if os(macOS)
+/// Where the copy for the iPhone app goes, as db::default_export_path in Rust:
+/// `$SORCERY_EXPORT` ("off" disables it), else `iCloud Drive/Sorcery/sorcery-collection.db`
+/// if iCloud Drive is set up.
+func defaultExportPath() -> URL? {
+    if let v = ProcessInfo.processInfo.environment["SORCERY_EXPORT"] {
+        return v.isEmpty || v == "off" ? nil : URL(fileURLWithPath: v)
+    }
+    let icloud = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: icloud.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+    return icloud.appendingPathComponent("Sorcery/sorcery-collection.db")
+}
+#endif
+
 struct StoreError: Error, CustomStringConvertible {
     let description: String
 }
@@ -42,11 +57,12 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 final class Store {
     private var db: OpaquePointer?
 
-    init(path: URL = databasePath()) throws {
+    /// - Parameter readOnly: for the iPhone app's copy of the collection.
+    init(path: URL = databasePath(), readOnly: Bool = false) throws {
         guard FileManager.default.fileExists(atPath: path.path) else {
             throw StoreError(description: "no database at \(path.path). Ask Claude to run sync_cards first.")
         }
-        guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(path.path, &db, readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
             throw StoreError(description: "cannot open \(path.path)")
         }
         // The MCP server and sorcery-entry may write at the same time: wait instead of failing.
@@ -92,6 +108,52 @@ final class Store {
         return out
     }
 
+    /// (type, rarity), nil if the card is not in the card table.
+    func cardInfo(_ card: String) throws -> (type: String, rarity: String)? {
+        var info: (String, String)?
+        try query("SELECT type, rarity FROM cards WHERE name = ?1", [card]) { s in info = (text(s, 0), text(s, 1)) }
+        return info
+    }
+
+    /// Lists containing the card, with the copies each needs (all sections). Sell lists don't
+    /// count: a card on a sell list is not wanted.
+    func listNeeds(_ card: String) throws -> [ListNeed] {
+        var out: [ListNeed] = []
+        try query(
+            """
+            SELECT l.name, l.kind, SUM(c.qty) FROM list_cards c JOIN lists l ON l.id = c.list_id
+            WHERE c.card = ?1 AND lower(l.kind) <> 'sell' GROUP BY l.id ORDER BY l.name
+            """,
+            [card]
+        ) { s in out.append(ListNeed(list: text(s, 0), kind: text(s, 1), need: Int(sqlite3_column_int64(s, 2)))) }
+        return out
+    }
+
+    /// Cheapest Cardmarket price in EUR and its set; nil without prices (never synced, or not sold).
+    func cheapestPrice(_ card: String) -> (eur: Double, set: String)? {
+        var price: (Double, String)?
+        try? query(
+            """
+            SELECT pr.normal, COALESCE(e.name, '') FROM cm_products p
+            JOIN cm_prices pr ON pr.product = p.id LEFT JOIN cm_expansions e ON e.id = p.expansion
+            WHERE p.card = ?1 AND pr.normal IS NOT NULL ORDER BY pr.normal LIMIT 1
+            """,
+            [card]
+        ) { s in price = (sqlite3_column_double(s, 0), text(s, 1)) }
+        return price
+    }
+
+    func status(_ card: String) throws -> CardStatus {
+        let info = try cardInfo(card)
+        return CardStatus(
+            card: card,
+            holdings: try holdings(card),
+            limit: info.flatMap { copyLimit(type: $0.type, rarity: $0.rarity) },
+            needs: try listNeeds(card),
+            price: cheapestPrice(card)
+        )
+    }
+
     func layers() throws -> [String] {
         var out = ["owned", "ordered", "promised"]
         try query("SELECT DISTINCT lower(layer) FROM holdings ORDER BY 1") { s in
@@ -104,6 +166,18 @@ final class Store {
     private func exec(_ sql: String) throws {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
             throw StoreError(description: "SQL error: \(String(cString: sqlite3_errmsg(db)))")
+        }
+    }
+
+    /// Writes a copy of the database for the iPhone app, as Db::export_snapshot in Rust:
+    /// VACUUM INTO beside the target, then a rename, so iCloud never syncs a half-written file.
+    func exportSnapshot(to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tmp = url.deletingPathExtension().appendingPathExtension("db.tmp")
+        try? FileManager.default.removeItem(at: tmp)
+        try query("VACUUM INTO ?1", [tmp.path]) { _ in }
+        guard rename(tmp.path, url.path) == 0 else {
+            throw StoreError(description: "cannot replace \(url.path)")
         }
     }
 

@@ -1,6 +1,6 @@
 # Sorcery Scanner
 
-A Mac app that recognises Sorcery: Contested Realm cards with a camera and collects them in a list. You can copy the list as text (`3 Blink` lines, for a deck site or any app that imports deck lists) or, with [sorcery-mcp](../README.md) installed, add it to your collection.
+A Mac app that recognises Sorcery: Contested Realm cards with a camera and collects them in a list, and an iPhone app that tells you whether you have enough of a card ([below](#iphone-app-sorcery-check)). You can copy the list as text (`3 Blink` lines, for a deck site or any app that imports deck lists) or, with [sorcery-mcp](../README.md) installed, add it to your collection.
 
 It works best with an iPhone as the camera (Continuity Camera). The Mac's built-in camera also works.
 
@@ -63,6 +63,24 @@ When the list is complete:
 - **Copy as text** copies `N Name` lines, ready to paste.
 - **Add to library** (only with sorcery-mcp installed) adds the whole list to the chosen layer (owned, ordered, …) and empties the list.
 - **Clear…** empties the list.
+
+## iPhone app: Sorcery Check
+
+Point the iPhone at a card and it tells you whether your collection has enough of it: "Need 1 more for Archimago", "Enough: you have 4, a deck takes 4", or "You don't have this card", with your copies per layer, the decks and lists that contain the card, the copy limit and the price. It recognises cards with the same code as the Mac app and works offline.
+
+It needs [sorcery-mcp](../README.md): after every change, sorcery-mcp, sorcery-entry and this scanner's "Add to library" write a copy of the collection to `iCloud Drive/Sorcery/sorcery-collection.db`, and the app reads that copy. (`SORCERY_EXPORT=off` turns the copy off; `SORCERY_EXPORT=/some/path.db` writes it elsewhere.)
+
+Install on your own iPhone (a free Apple ID is enough; the app then runs for 7 days and is reinstalled from Xcode with one click):
+
+1. Open `scanner/iOS/SorceryCheck.xcodeproj` in Xcode.
+2. Xcode → Settings → Accounts: sign in with your Apple ID.
+3. Select the SorceryCheck target → Signing & Capabilities → Team: your Personal Team. If Xcode says the bundle identifier is taken, change it to something unique, e.g. `com.yourname.sorcery-check`.
+4. Connect the iPhone by cable once and allow developer mode: Settings → Privacy & Security → Developer Mode (it appears after the first connection), then restart the phone.
+5. Choose the iPhone as run destination and press Run (⌘R). The first time, trust the developer on the phone: Settings → General → VPN & Device Management.
+
+In the app, tap "Collection file" once and pick `iCloud Drive → Sorcery → sorcery-collection.db`. The app reads it again every time you open it; the top bar shows how old it is. Without network it uses the last copy.
+
+The last recognised card stays on screen after you take it away. If the app is unsure, tap the right one of its three guesses.
 
 ## How it recognises cards
 
