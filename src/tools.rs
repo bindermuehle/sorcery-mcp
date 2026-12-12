@@ -5,6 +5,7 @@ use crate::parse::{parse_list, Entry, DEFAULT_SECTION};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ pub fn definitions() -> Value {
             "Download the official Sorcery card database and Cardmarket's product names (or import local JSON files). Run once after setup and after new sets release.",
             json!({"path": {"type": "string", "description": "Local card JSON to import instead of downloading. Skips Cardmarket unless cardmarket_path is given"},
                    "cardmarket_path": {"type": "string", "description": "Local Cardmarket product list JSON to import instead of downloading"}}), &[]),
+        tool("import_phone_scans",
+            "Add the cards sent from the iPhone app (Sorcery Check) to the collection. Each sent list says which layer it goes to; 'layer' overrides that for all. Imported files move to Inbox/Imported.",
+            json!({"layer": layer("Layer for all sent lists, instead of the one chosen on the phone")}), &[]),
         tool("sync_prices",
             "Download current Cardmarket prices (EUR, updated daily) and product names. sync_cards does this too.",
             json!({}), &[]),
@@ -118,10 +122,11 @@ pub fn definitions() -> Value {
 // ---------- dispatch ----------
 
 pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
-    // The sync tools run their own transactions.
+    // These run their own transactions.
     let synced = match name {
         "sync_cards" => Some(sync_cards(db, args)),
         "sync_prices" => Some(sync_cardmarket(db)),
+        "import_phone_scans" => Some(import_phone_scans(db, args)),
         _ => None,
     };
     if let Some(result) = synced {
@@ -176,6 +181,73 @@ const CHANGING_TOOLS: [&str; 8] = [
     "list_remove",
     "list_delete",
 ];
+
+/// Where the iPhone app puts scanned lists: `Inbox` next to the collection copy.
+fn inbox_dir(db: &Db) -> Option<PathBuf> {
+    Some(db.export_path.as_ref()?.parent()?.join("Inbox"))
+}
+
+/// Adds the lists sent from the iPhone app. A sent list is a text file of "N Name" lines with a
+/// "// layer: owned" line. All files go in one transaction; they are moved to Inbox/Imported only
+/// after it committed, so a failure leaves them to be imported again.
+fn import_phone_scans(db: &mut Db, args: &Value) -> Result<String> {
+    let dir = inbox_dir(db).ok_or_else(|| {
+        anyhow!("no iCloud Drive folder for the iPhone app: iCloud Drive is not set up or SORCERY_EXPORT is off")
+    })?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    files.retain(|p| p.extension().is_some_and(|x| x == "txt"));
+    files.sort();
+    if files.is_empty() {
+        return Ok(format!("No scans from the phone waiting in {}.", dir.display()));
+    }
+    let override_layer = opt_str(args, "layer").map(str::to_lowercase);
+
+    db.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<String> {
+        let mut out = String::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+            let sent_layer = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("// layer:").map(|x| x.trim().to_lowercase()))
+                .filter(|l| !l.is_empty());
+            let layer = override_layer.clone().or(sent_layer).unwrap_or_else(|| "owned".into());
+            let (cards, unknown) = resolve_entries(db, parse_list(&text))?;
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            writeln!(out, "\n{name} → {layer}:")?;
+            for (card, qty) in merge_sections(&cards) {
+                let now = db.holdings_add(&card, &layer, qty)?;
+                writeln!(out, "+{qty} {card} (now {now})")?;
+            }
+            out.push_str(&unknown_report(db, &unknown)?);
+        }
+        Ok(out)
+    })();
+    let out = match result {
+        Ok(out) => {
+            db.conn.execute_batch("COMMIT")?;
+            out
+        }
+        Err(e) => {
+            db.conn.execute_batch("ROLLBACK").ok();
+            return Err(e);
+        }
+    };
+    let done = dir.join("Imported");
+    std::fs::create_dir_all(&done)?;
+    for file in &files {
+        let mut target = done.join(file.file_name().unwrap_or_default());
+        let mut n = 1;
+        while target.exists() {
+            target = done.join(format!("{}-{n}.txt", file.file_stem().unwrap_or_default().to_string_lossy()));
+            n += 1;
+        }
+        std::fs::rename(file, &target)?;
+    }
+    Ok(format!("Imported {} list(s) from the phone:{out}", files.len()))
+}
 
 /// A failed copy must not fail the tool: the change itself is saved.
 fn export(db: &Db) {
@@ -1324,6 +1396,37 @@ mod tests {
         run(&mut db, "collection_add", json!({"cards": "1 Blink"}));
         assert_eq!(Db::open(&copy).unwrap().holding("Blink", "owned").unwrap(), 3);
         assert!(!copy.with_extension("db.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn imports_lists_sent_from_the_phone() {
+        let dir = std::env::temp_dir().join(format!("sorcery-mcp-inbox-{}", std::process::id()));
+        let inbox = dir.join("Inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let mut db = db_with_cards();
+        db.export_path = Some(dir.join("sorcery-collection.db"));
+        assert!(run(&mut db, "import_phone_scans", json!({})).starts_with("No scans from the phone"));
+
+        std::fs::write(inbox.join("scan-1.txt"), "// Sorcery Check\n// layer: ordered\n2 Blink\n1 Wyvren Hatchling\n").unwrap();
+        std::fs::write(inbox.join("scan-2.txt"), "1 Blink\n").unwrap();
+        std::fs::write(inbox.join("notes.md"), "not a scan").unwrap();
+        let out = run(&mut db, "import_phone_scans", json!({}));
+        assert!(out.starts_with("Imported 2 list(s)"), "{out}");
+        assert!(out.contains("scan-1.txt → ordered:\n+2 Blink (now 2)"), "{out}");
+        assert!(out.contains("Wyvren Hatchling"), "{out}");
+        // Without a layer line: owned.
+        assert_eq!(db.holding("Blink", "owned").unwrap(), 1);
+        assert!(inbox.join("Imported/scan-1.txt").exists() && !inbox.join("scan-1.txt").exists());
+        assert!(inbox.join("notes.md").exists());
+        // The copy for the phone is rewritten.
+        assert_eq!(Db::open(&dir.join("sorcery-collection.db")).unwrap().holding("Blink", "ordered").unwrap(), 2);
+
+        // 'layer' overrides; the same file name again doesn't overwrite the imported one.
+        std::fs::write(inbox.join("scan-1.txt"), "// layer: ordered\n1 Zap!\n").unwrap();
+        run(&mut db, "import_phone_scans", json!({"layer": "promised"}));
+        assert_eq!(db.holding("Zap!", "promised").unwrap(), 1);
+        assert!(inbox.join("Imported/scan-1-1.txt").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

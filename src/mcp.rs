@@ -13,7 +13,8 @@ The collection is split into layers: 'owned' (physical copies), 'ordered' (bough
 'promised' (promised by someone), or any other name. Lists (decks, want lists, ...) are separate from the collection; \
 a deck's 'collection' section is Sorcery's in-game Collection zone, not the card collection. \
 Card inputs are paste lists: one 'N Name' per line, optional '# Section' headers. \
-Unknown card names are never stored: ask the user which card was meant.";
+Unknown card names are never stored: ask the user which card was meant. \
+The iPhone app (Sorcery Check) can send scanned cards; import_phone_scans adds them.";
 
 pub struct Server {
     db: Db,
@@ -150,7 +151,7 @@ mod tests {
         let mut s = server();
         let r = call(&mut s, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
         for t in tools {
             assert!(t["name"].is_string() && t["description"].is_string());
             assert_eq!(t["inputSchema"]["type"], "object");
