@@ -141,6 +141,13 @@ impl App {
         self.wants.get(&card.to_lowercase()).map_or(0, |w| w.iter().map(|w| w.missing).max().unwrap_or(0))
     }
 
+    /// Rewrites the iPhone app's copy of the collection. A failure is logged, the change stays.
+    fn export(&mut self) {
+        if let Err(e) = self.db.export_snapshot() {
+            self.push_log(Tone::Warn, format!("copy for the iPhone app not written: {e:#}"));
+        }
+    }
+
     fn layer(&self) -> &str {
         &self.layers[self.layer]
     }
@@ -181,7 +188,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit = true,
-            KeyCode::Char('z') if ctrl => self.undo()?,
+            KeyCode::Char('z') if ctrl => {
+                self.undo()?;
+                self.export();
+            }
             KeyCode::Char('d') if ctrl => self.apply(false)?,
             KeyCode::Enter => self.apply(true)?,
             KeyCode::Esc if self.input.is_empty() => self.quit = true,
@@ -217,6 +227,7 @@ impl App {
         } else {
             self.remove(&card, &layer, self.qty)?;
         }
+        self.export();
         self.input.clear();
         self.update_results();
         Ok(())
@@ -498,7 +509,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
 
 fn main() -> Result<()> {
     let path = default_path();
-    let db = Db::open(&path)?;
+    let mut db = Db::open(&path)?;
+    db.export_path = sorcery_mcp::db::default_export_path();
     if db.card_count()? == 0 {
         eprintln!("The card database at {} is empty. Ask Claude to run sync_cards first.", path.display());
         std::process::exit(1);

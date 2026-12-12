@@ -19,6 +19,8 @@ fn stdio_session_computes_delta() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_sorcery-mcp"))
         .env("SORCERY_DB", &db)
+        // Never write the test data to the iPhone app's copy in iCloud Drive.
+        .env("SORCERY_EXPORT", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

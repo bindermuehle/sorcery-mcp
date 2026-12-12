@@ -9,6 +9,9 @@ use crate::text::{distance, normalize};
 
 pub struct Db {
     pub conn: Connection,
+    /// Where to write a copy of the database after each change, for the iPhone app.
+    /// None: no copy (tests, and when iCloud Drive is not set up).
+    pub export_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +158,34 @@ pub fn default_path() -> PathBuf {
         .join("sorcery.db")
 }
 
+/// Where the copy for the iPhone app goes: `$SORCERY_EXPORT` ("off" disables it), else
+/// `iCloud Drive/Sorcery/sorcery-collection.db` if iCloud Drive is set up.
+pub fn default_export_path() -> Option<PathBuf> {
+    match std::env::var("SORCERY_EXPORT") {
+        Ok(v) if v.is_empty() || v == "off" => return None,
+        Ok(v) => return Some(PathBuf::from(v)),
+        Err(_) => {}
+    }
+    let icloud = dirs::home_dir()?.join("Library/Mobile Documents/com~apple~CloudDocs");
+    icloud.is_dir().then(|| icloud.join("Sorcery").join("sorcery-collection.db"))
+}
+
 impl Db {
+    /// Writes a copy of the database to `export_path`, if set. VACUUM INTO gives a consistent
+    /// copy even while another program writes; the copy is written beside the target and then
+    /// renamed, so iCloud never syncs a half-written file.
+    pub fn export_snapshot(&self) -> Result<()> {
+        let Some(path) = &self.export_path else { return Ok(()) };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("db.tmp");
+        std::fs::remove_file(&tmp).ok();
+        self.conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
@@ -165,14 +195,14 @@ impl Db {
         // other writes, and the busy timeout makes a writer wait for the other instead of failing.
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let db = Db { conn };
+        let db = Db { conn, export_path: None };
         db.migrate()?;
         Ok(db)
     }
 
     /// An empty in-memory database, for tests.
     pub fn memory() -> Result<Self> {
-        let db = Db { conn: Connection::open_in_memory()? };
+        let db = Db { conn: Connection::open_in_memory()?, export_path: None };
         db.migrate()?;
         Ok(db)
     }

@@ -119,10 +119,16 @@ pub fn definitions() -> Value {
 
 pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
     // The sync tools run their own transactions.
-    match name {
-        "sync_cards" => return sync_cards(db, args),
-        "sync_prices" => return sync_cardmarket(db),
-        _ => {}
+    let synced = match name {
+        "sync_cards" => Some(sync_cards(db, args)),
+        "sync_prices" => Some(sync_cardmarket(db)),
+        _ => None,
+    };
+    if let Some(result) = synced {
+        if result.is_ok() {
+            export(db);
+        }
+        return result;
     }
     let handler: fn(&Db, &Value) -> Result<String> = match name {
         "search_cards" => search_cards,
@@ -150,10 +156,32 @@ pub fn call(db: &mut Db, name: &str, args: &Value) -> Result<String> {
     let result = handler(db, args);
     if result.is_ok() {
         db.conn.execute_batch("COMMIT")?;
+        if CHANGING_TOOLS.contains(&name) {
+            export(db);
+        }
     } else {
         db.conn.execute_batch("ROLLBACK").ok();
     }
     result
+}
+
+/// Tools that change holdings or lists: after them the iPhone app's copy is rewritten.
+const CHANGING_TOOLS: [&str; 8] = [
+    "collection_add",
+    "collection_remove",
+    "collection_set",
+    "collection_move",
+    "list_import",
+    "list_add",
+    "list_remove",
+    "list_delete",
+];
+
+/// A failed copy must not fail the tool: the change itself is saved.
+fn export(db: &Db) {
+    if let Err(e) = db.export_snapshot() {
+        eprintln!("sorcery-mcp: copy for the iPhone app not written: {e:#}");
+    }
 }
 
 // ---------- argument helpers ----------
@@ -1276,6 +1304,26 @@ mod tests {
         let entry = writer.join().unwrap();
         assert_eq!(entry.holding("Blink", "owned").unwrap(), 3);
         drop((server, entry));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn changes_write_a_copy_for_the_phone() {
+        let dir = std::env::temp_dir().join(format!("sorcery-mcp-export-{}", std::process::id()));
+        let copy = dir.join("phone").join("sorcery-collection.db");
+        let mut db = db_with_cards();
+        db.export_path = Some(copy.clone());
+        // Reading doesn't write a copy; changing does.
+        run(&mut db, "lists", json!({}));
+        assert!(!copy.exists());
+        run(&mut db, "collection_add", json!({"cards": "2 Blink"}));
+        let phone = Db::open(&copy).unwrap();
+        assert_eq!(phone.holding("Blink", "owned").unwrap(), 2);
+        assert_eq!(phone.card_count().unwrap(), 8);
+        drop(phone);
+        run(&mut db, "collection_add", json!({"cards": "1 Blink"}));
+        assert_eq!(Db::open(&copy).unwrap().holding("Blink", "owned").unwrap(), 3);
+        assert!(!copy.with_extension("db.tmp").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
