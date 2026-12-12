@@ -13,8 +13,15 @@ func imageDirectory() -> URL {
     dataDirectory().appendingPathComponent("images")
 }
 
+/// Slugs come from the card API and become file names: only letters, digits, "_" and "-", so a
+/// slug like "../x" can't write outside the images folder.
+func isSafeSlug(_ slug: String) -> Bool {
+    !slug.isEmpty && slug.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-" }
+}
+
 func imageURL(_ slug: String) -> URL {
-    imageDirectory().appendingPathComponent("\(slug).jpg")
+    precondition(isSafeSlug(slug), "unsafe slug \(slug)")
+    return imageDirectory().appendingPathComponent("\(slug).jpg")
 }
 
 /// File name without extension -> Drive file id, from the folder's public embedded view.
@@ -48,7 +55,7 @@ func apiPrintings() async throws -> [Printing] {
     for card in cards {
         guard let name = card["name"] as? String else { continue }
         for p in card["printings"] as? [[String: Any]] ?? [] {
-            guard let slug = p["slug"] as? String else { continue }
+            guard let slug = p["slug"] as? String, isSafeSlug(slug) else { continue }
             let meta = p["meta"] as? [String: Any] ?? [:]
             out.append(Printing(
                 slug: slug, card: name,
@@ -74,7 +81,7 @@ func loadPrintings() throws -> [Printing] {
     }
     return text.split(separator: "\n").compactMap { line in
         let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-        return f.count == 5 ? Printing(slug: f[0], card: f[1], set: f[2], finish: f[3], product: f[4]) : nil
+        return f.count == 5 && isSafeSlug(f[0]) ? Printing(slug: f[0], card: f[1], set: f[2], finish: f[3], product: f[4]) : nil
     }
 }
 

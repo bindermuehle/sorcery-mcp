@@ -2,13 +2,19 @@
 # Builds "Sorcery Scanner.app" next to this script. The bundle is needed for camera access:
 # macOS asks for permission only for apps with NSCameraUsageDescription, and offers the iPhone
 # (Continuity Camera) only to apps with NSCameraUseContinuityCameraDeviceType.
+#   ./build-app.sh              for this Mac
+#   ./build-app.sh --universal  for Apple Silicon and Intel, e.g. for a release
 set -euo pipefail
 cd "$(dirname "$0")"
-swift build -c release
+flags=(-c release)
+if [ "${1:-}" = "--universal" ]; then flags+=(--arch arm64 --arch x86_64); fi
+swift build "${flags[@]}"
+# The output folder differs between toolchains and for universal builds: ask swift.
+binary="$(swift build "${flags[@]}" --show-bin-path)/SorceryScan"
 app="Sorcery Scanner.app"
 rm -rf "./$app"
 mkdir -p "./$app/Contents/MacOS"
-cp .build/release/SorceryScan "./$app/Contents/MacOS/sorcery-scan"
+cp "$binary" "./$app/Contents/MacOS/sorcery-scan"
 # The fingerprint index: recognition needs only this, not the reference images.
 mkdir -p "./$app/Contents/Resources"
 cp index/fingerprints.json index/fingerprints.bin "./$app/Contents/Resources/"

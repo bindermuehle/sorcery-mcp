@@ -38,4 +38,12 @@ final class NameTests: XCTestCase {
         ]
         XCTAssertEqual(titleLines(lines, width: 380, height: 531), ["Master Necromancer"])
     }
+
+    func testOnlySafeSlugsBecomeFileNames() {
+        XCTAssertTrue(isSafeSlug("004-13_treasures_of_britain-b-s"))
+        XCTAssertFalse(isSafeSlug("../../Library/x"))
+        XCTAssertFalse(isSafeSlug("a/b"))
+        XCTAssertFalse(isSafeSlug("Blink"))
+        XCTAssertFalse(isSafeSlug(""))
+    }
 }
