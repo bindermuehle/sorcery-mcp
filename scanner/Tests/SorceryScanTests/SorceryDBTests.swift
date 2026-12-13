@@ -46,6 +46,17 @@ final class CardDatabaseTests: XCTestCase {
         XCTAssertNil(db.card(named: "Lance")?.limit)
     }
 
+    func testTradeKeepFollowsSorceryDB() {
+        XCTAssertEqual(db.card(named: "Blink")?.tradeKeep, 4)
+        XCTAssertEqual(db.card(named: "Archimago")?.tradeKeep, 1)
+        XCTAssertEqual(db.card(named: "Maelstrom")?.tradeKeep, 1)
+        XCTAssertNil(db.card(named: "Lance")?.tradeKeep)
+        // Without rarity sorcery-db keeps 4, unlike the deck limit.
+        let plain = CardInfo(slug: "x", name: "X", type: "Minion", category: "Spell", rarity: nil, printings: [])
+        XCTAssertNil(plain.limit)
+        XCTAssertEqual(plain.tradeKeep, 4)
+    }
+
     func testSaveAndLoadRoundTrip() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("cards-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -113,6 +124,43 @@ final class SorceryDBTests: XCTestCase {
         XCTAssertEqual(message, "Added 3 cards to sorcery-db (2 foil).")
         let posted = FakeServer.bodies.prefix(2).map { try! JSONSerialization.jsonObject(with: $0) as! [String: AnyHashable] }
         XCTAssertEqual(posted, [["printing": "002-blink-b-f", "delta": 2], ["printing": "004-archimago-b-s", "delta": 1]])
+    }
+
+    func testTradePilesFromTheExport() async throws {
+        // No export yet: no piles.
+        XCTAssertNil(db.tradeCopies("Blink", foil: false, scanned: 1))
+        FakeServer.routes["GET /api/export"] = (200, Self.export)
+        try await db.refresh()
+        // 4 normal Blinks over two sets: every further one is trade.
+        XCTAssertEqual(db.tradeCopies("Blink", foil: false, scanned: 0), 0)
+        XCTAssertEqual(db.tradeCopies("Blink", foil: false, scanned: 2), 2)
+        XCTAssertEqual(db.isTrade("Blink", foil: false, copy: 1), true)
+        // Foils count on their own: 1 foil, so the 4th scanned foil is the first trade.
+        XCTAssertEqual(db.tradeCopies("Blink", foil: true, scanned: 4), 1)
+        XCTAssertEqual((1...4).map { db.isTrade("Blink", foil: true, copy: $0) }, [false, false, false, true])
+        // An Avatar after one copy; tokens never; unknown cards: nothing to say.
+        XCTAssertEqual(db.isTrade("Archimago", foil: false, copy: 1), true)
+        XCTAssertEqual(db.tradeCopies("Lance", foil: false, scanned: 9), 0)
+        XCTAssertNil(db.tradeCopies("Zzyzx", foil: false, scanned: 1))
+        XCTAssertNil(db.isTrade("Blink", foil: false, copy: 0))
+        // Collections without a trade list say nothing.
+        XCTAssertNil(WebCollection(base: db.base).isTrade("Blink", foil: false, copy: 1))
+    }
+
+    func testAddSaysWhereTheCardsWent() async throws {
+        FakeServer.routes["GET /api/export"] = (200, Self.export)
+        try await db.refresh()
+        // sorcery-db answers each booking with how the trade list changed; here 1 every time.
+        FakeServer.routes["POST /api/bestand"] = (200, #"{"buchung": 7, "delta": 1, "trade": 1}"#)
+        var list = ScanList()
+        list.change("Blink", by: 1, foil: true)
+        list.change("Archimago", by: 1)
+        let fits = try await db.add(list.entries, layer: "Sammlung")
+        XCTAssertEqual(fits, "Added 2 cards to sorcery-db (1 foil): 0 collection, 2 trade. Trade list not as the piles said: Blink (Foil) 1 instead of 0.")
+        // As the piles said: no remark.
+        try await db.refresh()
+        let archimago = try await db.add([ScannedCard(card: "Archimago", qty: 1)], layer: "Sammlung")
+        XCTAssertEqual(archimago, "Added 1 cards to sorcery-db: 0 collection, 1 trade.")
     }
 
     func testAFailureSaysWhatWasBooked() async throws {

@@ -104,11 +104,25 @@ protocol CardCollection: AnyObject {
     func refresh() async throws
     /// When the local copy was loaded; nil when the collection is asked live.
     var asOf: Date? { get }
+    /// For collections with a trade list: of `scanned` new copies of the card in this finish,
+    /// how many the collection will put onto it when they are added. Answers at once from the
+    /// local copy, so the apps can say for every scan which pile the card goes to.
+    /// nil: no trade list, the card is unknown or there is no local copy yet.
+    func tradeCopies(_ card: String, foil: Bool, scanned: Int) -> Int?
 }
 
 extension CardCollection {
     func refresh() async throws {}
     var asOf: Date? { nil }
+    func tradeCopies(_ card: String, foil: Bool, scanned: Int) -> Int? { nil }
+
+    /// Whether the `copy`-th scanned copy (1, 2, …) of the card in this finish goes onto the
+    /// trade list; nil without a trade list. The trade list takes the last copies.
+    func isTrade(_ card: String, foil: Bool, copy: Int) -> Bool? {
+        guard copy > 0, let upTo = tradeCopies(card, foil: foil, scanned: copy),
+              let before = tradeCopies(card, foil: foil, scanned: copy - 1) else { return nil }
+        return upTo > before
+    }
 }
 
 // MARK: - web
