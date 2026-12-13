@@ -4,7 +4,7 @@ The Mac scanner and the iPhone app (Sorcery Check) can work with different colle
 
 | Kind | Mac scanner | iPhone app |
 |---|---|---|
-| sorcery-mcp | Reads and writes the sorcery-mcp database on the Mac | Reads sorcery-mcp's copy in `iCloud Drive/Sorcery`; added cards go to `Sorcery/Inbox`, and Claude's `import_phone_scans` adds them on the Mac |
+| sorcery-mcp | Reads and writes the sorcery-mcp database on the Mac | Reads sorcery-mcp's copy in `iCloud Drive/Sorcery`; added cards go to `Sorcery/Inbox`; sorcery-mcp (while Claude runs) and sorcery-entry import them within 20 seconds |
 | sorcery-db | Downloads its collection export; books per printing | Same, live, with the last download kept for offline use |
 | Web service | Asks and adds over HTTP | Asks and adds over HTTP, live (the phone must reach the service, e.g. VPN on) |
 

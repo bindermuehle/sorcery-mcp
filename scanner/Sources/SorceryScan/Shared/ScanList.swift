@@ -76,3 +76,27 @@ struct ScanList: Equatable {
         try? (text + "\n").write(to: Self.fileURL, atomically: true, encoding: .utf8)
     }
 }
+
+/// The iPhone app's Inbox in iCloud Drive (Sorcery/Inbox): lists sent to sorcery-mcp on the Mac.
+enum Inbox {
+    /// The cards in the lists still waiting in the Inbox, per lowercased card name and layer
+    /// ("// layer: x" line, else owned). Files the collection copy lists as imported are
+    /// skipped: the copy can arrive before the file's deletion does.
+    static func waitingCards(inbox: URL, imported: Set<String>) -> [String: [String: Int]] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? []
+        var out: [String: [String: Int]] = [:]
+        for file in files where file.pathExtension == "txt" && !imported.contains(file.lastPathComponent) {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let layer = text.split(separator: "\n").lazy
+                .compactMap { $0.trimmingCharacters(in: .whitespaces).dropPrefix("// layer:") }
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .first { !$0.isEmpty } ?? "owned"
+            for e in ScanList(text: text).entries { out[e.card.lowercased(), default: [:]][layer, default: 0] += e.qty }
+        }
+        return out
+    }
+}
+
+private extension String {
+    func dropPrefix(_ prefix: String) -> String? { hasPrefix(prefix) ? String(dropFirst(prefix.count)) : nil }
+}

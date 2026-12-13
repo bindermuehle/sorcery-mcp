@@ -56,6 +56,10 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 
 final class Store {
     private var db: OpaquePointer?
+    /// One statement at a time: the iPhone's list asks for every row's status at once, from
+    /// several threads, and one SQLite connection must not be used by two threads at a time.
+    /// Recursive, so `addAll` holds it for its whole transaction.
+    private let lock = NSRecursiveLock()
 
     /// - Parameter readOnly: for the iPhone app's copy of the collection.
     init(path: URL = databasePath(), readOnly: Bool = false) throws {
@@ -74,6 +78,8 @@ final class Store {
     }
 
     private func query(_ sql: String, _ args: [String] = [], row: (OpaquePointer) -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw StoreError(description: "SQL error: \(String(cString: sqlite3_errmsg(db)))")
@@ -154,6 +160,17 @@ final class Store {
         )
     }
 
+    /// The iPhone app's Inbox files sorcery-mcp has imported (none in databases from before
+    /// that record).
+    func importedInboxFiles() throws -> Set<String> {
+        var exists = false
+        try query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox_imports'") { _ in exists = true }
+        guard exists else { return [] }
+        var out = Set<String>()
+        try query("SELECT file FROM inbox_imports") { s in out.insert(text(s, 0)) }
+        return out
+    }
+
     func layers() throws -> [String] {
         var out = ["owned", "ordered", "promised"]
         try query("SELECT DISTINCT lower(layer) FROM holdings ORDER BY 1") { s in
@@ -164,6 +181,8 @@ final class Store {
     }
 
     private func exec(_ sql: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
             throw StoreError(description: "SQL error: \(String(cString: sqlite3_errmsg(db)))")
         }
@@ -183,6 +202,8 @@ final class Store {
 
     /// Adds a whole scan list to one layer: all of it or, on an error, nothing.
     func addAll(_ items: [(card: String, qty: Int)], layer: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         // IMMEDIATE takes the write lock up front, as the MCP server's tool calls do.
         try exec("BEGIN IMMEDIATE")
         do {

@@ -11,8 +11,9 @@ use ratatui::{DefaultTerminal, Frame};
 use sorcery_mcp::db::{copy_limit, default_path, CardPrice, Db};
 use sorcery_mcp::parse::split_qty;
 use sorcery_mcp::search::Index;
-use sorcery_mcp::tools::{all_layers, compute_delta};
+use sorcery_mcp::tools::{all_layers, compute_delta, import_inbox};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 const RESULTS: usize = 12;
 
@@ -146,6 +147,17 @@ impl App {
         if let Err(e) = self.db.export_snapshot() {
             self.push_log(Tone::Warn, format!("copy for the iPhone app not written: {e:#}"));
         }
+    }
+
+    /// Imports the lists the iPhone app sent, as the MCP server does every 20 seconds.
+    fn import_phone_scans(&mut self) -> Result<()> {
+        if let Some((n, out)) = import_inbox(&mut self.db, None)? {
+            let cards: i64 = out.lines().filter_map(|l| l.strip_prefix('+')?.split(' ').next()?.parse::<i64>().ok()).sum();
+            self.push_log(Tone::Info, format!("imported {cards} cards from the phone ({n} list(s))"));
+            self.refresh_wants()?;
+            self.export();
+        }
+        Ok(())
     }
 
     fn layer(&self) -> &str {
@@ -496,8 +508,19 @@ impl App {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let mut inbox_checked: Option<Instant> = None;
     while !app.quit {
+        // Cards sent from the phone, every 20 seconds.
+        if inbox_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+            inbox_checked = Some(Instant::now());
+            if let Err(e) = app.import_phone_scans() {
+                app.push_log(Tone::Warn, format!("phone scans not imported: {e:#}"));
+            }
+        }
         terminal.draw(|f| app.draw(f))?;
+        if !event::poll(Duration::from_secs(1))? {
+            continue;
+        }
         if let Event::Key(key) = event::read()? {
             if let Err(e) = app.handle_key(key) {
                 app.push_log(Tone::Warn, format!("error: {e:#}"));

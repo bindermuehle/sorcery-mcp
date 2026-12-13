@@ -41,4 +41,17 @@ final class ScanListTests: XCTestCase {
         l.remove("Blink", foil: true)
         XCTAssertEqual(l.total, 4)
     }
+
+    func testWaitingListsCountInTheirLayer() throws {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("inbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        try FileManager.default.createDirectory(at: inbox.appendingPathComponent("Imported"), withIntermediateDirectories: true)
+        try "// Sorcery Check\n// layer: owned\n4 Castle Servants\n1 Blink\n".write(to: inbox.appendingPathComponent("phone-2.txt"), atomically: true, encoding: .utf8)
+        try "// layer: Ordered\n2 Blink\n".write(to: inbox.appendingPathComponent("phone-3.txt"), atomically: true, encoding: .utf8)
+        try "9 Wyvern\n".write(to: inbox.appendingPathComponent("phone-1.txt"), atomically: true, encoding: .utf8)
+        try "5 Blink\n".write(to: inbox.appendingPathComponent("Imported/phone-0.txt"), atomically: true, encoding: .utf8)
+        // phone-1 is in the copy already, its move not synced yet; Imported isn't read.
+        XCTAssertEqual(Inbox.waitingCards(inbox: inbox, imported: ["phone-1.txt"]),
+                       ["castle servants": ["owned": 4], "blink": ["owned": 1, "ordered": 2]])
+    }
 }

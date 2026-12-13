@@ -94,7 +94,6 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     /// Sets up the chosen collection again, e.g. when the app comes back to the screen: the Mac
     /// may have changed the collection meanwhile.
     func reloadCollection() {
-        statuses = [:]
         problem = nil
         switch config.kind {
         case .web, .sorceryDB:
@@ -109,7 +108,37 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             openLocalCopy()
         }
         loadLayers()
-        if let card = shownCard { show(card) }
+        // Ask again for every card on screen or in the list, instead of emptying `statuses`:
+        // the list asked once and wouldn't ask again. sorcery-db asks after its download.
+        if collection == nil {
+            statuses = [:]
+            status = nil
+        } else if config.kind == .sorceryMCP {
+            refreshKnownCards()
+        }
+    }
+
+    /// sorcery-mcp: copies the collection again if the Mac wrote a newer one, e.g. after it
+    /// imported the cards sent from here.
+    func reloadIfChanged() {
+        guard config.kind == .sorceryMCP, let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { return }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let file = url.hasDirectoryPath ? url.appendingPathComponent("sorcery-collection.db") : url
+        // iCloud only fetches a newer version when asked.
+        try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+        guard let changed = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+              changed > (collectionDate ?? .distantPast)
+        else { return }
+        reloadCollection()
+    }
+
+    private func refreshKnownCards() {
+        var cards = Set(statuses.keys).union(list.entries.map(\.card))
+        if let card = shownCard { cards.insert(card) }
+        for card in cards { refreshStatus(card) }
     }
 
     /// Copies the chosen file again (it changes with every change on the Mac). Without network the
@@ -166,9 +195,25 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             }
             hasCollection = true
             collectionDate = (try? localCopy.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            readInbox()
         } catch {
             problem = "The collection file can't be read: \(error)"
         }
+    }
+
+    /// The lists waiting in the Inbox count as part of the collection (sorcery-mcp only).
+    private func readInbox() {
+        guard let phone = collection as? PhoneCopyCollection,
+              let data = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+        else { return }
+        var stale = false
+        guard let folder = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale),
+              folder.hasDirectoryPath
+        else { return }
+        let access = folder.startAccessingSecurityScopedResource()
+        defer { if access { folder.stopAccessingSecurityScopedResource() } }
+        let imported = (try? phone.store.importedInboxFiles()) ?? []
+        phone.waiting = Inbox.waitingCards(inbox: folder.appendingPathComponent("Inbox"), imported: imported)
     }
 
     /// sorcery-db: download the export again; the statuses follow. Offline the last one stays.
@@ -181,11 +226,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
                 problem = "\(error)" + (collection.asOf != nil ? " Showing the last copy." : "")
             }
             collectionDate = collection.asOf
-            // Ask again for every card on screen or in the list. Not emptying `statuses`: the list
-            // asked while the download ran and wouldn't ask again.
-            var cards = Set(statuses.keys).union(list.entries.map(\.card))
-            if let card = shownCard { cards.insert(card) }
-            for card in cards { refreshStatus(card) }
+            refreshKnownCards()
         }
     }
 
@@ -273,7 +314,8 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
             let message = try await collection.add(cards, layer: layer)
             for c in cards { list.remove(c.card, foil: c.foil) }
             list.save()
-            for c in cards { statuses[c.card] = nil }
+            readInbox()
+            for c in cards { refreshStatus(c.card) }
             return message
         } catch {
             return "Not added: \(error)"
@@ -281,7 +323,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
     }
 
     /// sorcery-mcp can't be written from the phone: the cards go to Sorcery/Inbox, and Claude's
-    /// import_phone_scans adds them on the Mac.
+    /// sorcery-mcp or sorcery-entry imports them on the Mac.
     private func writeToInbox(_ cards: [ScannedCard], layer: String) throws -> String {
         guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else {
             throw StoreError(description: "Choose the Sorcery folder first.")
@@ -310,7 +352,7 @@ final class CheckModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSamp
         }
         if let e = coordinationError ?? writeError { throw e }
         let total = cards.reduce(0) { $0 + $1.qty }
-        return "Sent \(total) cards for \(layer). On the Mac, ask Claude to import your phone scans."
+        return "Sent \(total) cards for \(layer). The Mac imports them while Claude or sorcery-entry is open; they show here about a minute later."
     }
 
     // MARK: - camera

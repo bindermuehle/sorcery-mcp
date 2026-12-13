@@ -88,7 +88,7 @@ The last recognised card stays on screen after you take it away. If the app is u
 Every recognised card also goes on a list ("Scanned" in the top bar), with what the collection says about it. The same card counts again only after it was out of view for a moment; − and + fix counts. From the list:
 
 - **Share** or **Copy** gives `N Name` lines.
-- **Add to collection…** sends the cards to the Mac, for a layer you choose (owned, ordered, …), optionally only the cards you need (ones you don't have, or that a deck still misses). On the Mac, ask Claude to import your phone scans: sorcery-mcp's `import_phone_scans` adds them. The sent cards leave the phone's list.
+- **Add to collection…** sends the cards to the Mac, for a layer you choose (owned, ordered, …), optionally only the cards you need (ones you don't have, or that a deck still misses). On the Mac, sorcery-mcp imports and then deletes them within 20 seconds while Claude is open, and so does sorcery-entry while it runs; until then the phone counts the lists still in the Inbox as part of the collection, in the layer they were sent for. Otherwise ask Claude to import your phone scans. The sent cards leave the phone's list.
 
 ## How it recognises cards
 

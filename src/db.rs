@@ -268,6 +268,10 @@ impl Db {
                 finish TEXT NOT NULL,
                 product TEXT NOT NULL
             );
+            -- Files from the iPhone app's Inbox that were imported, with their text: a file still
+            -- there with the same text is not imported again, only deleted. The phone counts the
+            -- lists in its Inbox except those listed here (its copy can arrive before the delete).
+            CREATE TABLE IF NOT EXISTS inbox_imports (file TEXT PRIMARY KEY, content TEXT NOT NULL, imported_at TEXT NOT NULL);
             "#,
         )?;
         Ok(())

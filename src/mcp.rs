@@ -14,7 +14,7 @@ The collection is split into layers: 'owned' (physical copies), 'ordered' (bough
 a deck's 'collection' section is Sorcery's in-game Collection zone, not the card collection. \
 Card inputs are paste lists: one 'N Name' per line, optional '# Section' headers. \
 Unknown card names are never stored: ask the user which card was meant. \
-The iPhone app (Sorcery Check) can send scanned cards; import_phone_scans adds them.";
+The iPhone app (Sorcery Check) can send scanned cards; they are imported automatically every 20 seconds, import_phone_scans does it at once.";
 
 pub struct Server {
     db: Db,

@@ -16,7 +16,30 @@ final class PhoneCopyCollection: CardCollection {
 
     func layers() async throws -> [String] { try store.layers() }
 
-    func status(_ card: String) async throws -> CardStatus? { try store.status(card) }
+    /// The lists waiting in the Inbox (`Inbox.waitingCards`): card -> layer -> copies. Locked:
+    /// the list asks for statuses from several threads.
+    var waiting: [String: [String: Int]] {
+        get { lock.withLock { _waiting } }
+        set { lock.withLock { _waiting = newValue } }
+    }
+    private var _waiting: [String: [String: Int]] = [:]
+    private let lock = NSLock()
+
+    /// The copy's holdings plus the lists still waiting in the Inbox, in the layers they were
+    /// sent for.
+    func status(_ card: String) async throws -> CardStatus? {
+        let s = try store.status(card)
+        guard let extra = waiting[card.lowercased()] else { return s }
+        var holdings = s.holdings
+        for (layer, n) in extra.sorted(by: { $0.key < $1.key }) {
+            if let i = holdings.firstIndex(where: { $0.0.lowercased() == layer }) {
+                holdings[i].1 += n
+            } else {
+                holdings.append((layer, n))
+            }
+        }
+        return CardStatus(card: s.card, holdings: holdings, limit: s.limit, needs: s.needs, price: s.price)
+    }
 
     func add(_ cards: [ScannedCard], layer: String) async throws -> String { try send(cards, layer) }
 }

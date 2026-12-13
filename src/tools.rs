@@ -1,11 +1,12 @@
 //! MCP tool definitions and handlers. Output is plain text for Claude to read.
 
 use crate::db::{copy_limit, CardPrice, Db};
+use rusqlite::OptionalExtension;
 use crate::parse::{parse_list, Entry, DEFAULT_SECTION};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ pub fn definitions() -> Value {
             json!({"path": {"type": "string", "description": "Local card JSON to import instead of downloading. Skips Cardmarket unless cardmarket_path is given"},
                    "cardmarket_path": {"type": "string", "description": "Local Cardmarket product list JSON to import instead of downloading"}}), &[]),
         tool("import_phone_scans",
-            "Add the cards sent from the iPhone app (Sorcery Check) to the collection. Each sent list says which layer it goes to; 'layer' overrides that for all. Imported files move to Inbox/Imported.",
+            "Add the cards sent from the iPhone app (Sorcery Check) to the collection. Each sent list says which layer it goes to; 'layer' overrides that for all. Imported files are deleted. While this server runs it also imports them by itself every 20 seconds; this imports at once.",
             json!({"layer": layer("Layer for all sent lists, instead of the one chosen on the phone")}), &[]),
         tool("sync_prices",
             "Download current Cardmarket prices (EUR, updated daily) and product names. sync_cards does this too.",
@@ -187,70 +188,124 @@ fn inbox_dir(db: &Db) -> Option<PathBuf> {
     Some(db.export_path.as_ref()?.parent()?.join("Inbox"))
 }
 
-/// Adds the lists sent from the iPhone app. A sent list is a text file of "N Name" lines with a
-/// "// layer: owned" line. All files go in one transaction; they are moved to Inbox/Imported only
-/// after it committed, so a failure leaves them to be imported again.
+/// Adds the lists sent from the iPhone app (the `import_phone_scans` tool).
 fn import_phone_scans(db: &mut Db, args: &Value) -> Result<String> {
     let dir = inbox_dir(db).ok_or_else(|| {
         anyhow!("no iCloud Drive folder for the iPhone app: iCloud Drive is not set up or SORCERY_EXPORT is off")
     })?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    let layer = opt_str(args, "layer").map(str::to_lowercase);
+    Ok(match import_inbox(db, layer)? {
+        Some((n, out)) => format!("Imported {n} list(s) from the phone:{out}"),
+        None => format!("No scans from the phone waiting in {}.", dir.display()),
+    })
+}
+
+/// The scan files waiting in the Inbox, oldest name first.
+fn inbox_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();
     files.retain(|p| p.extension().is_some_and(|x| x == "txt"));
     files.sort();
-    if files.is_empty() {
-        return Ok(format!("No scans from the phone waiting in {}.", dir.display()));
-    }
-    let override_layer = opt_str(args, "layer").map(str::to_lowercase);
+    files
+}
 
+/// Imports the lists sent from the iPhone app: text files of "N Name" lines with a
+/// "// layer: owned" line; `layer` overrides that. Imported files are deleted. Returns how many
+/// files and a report, or None when nothing new waited. Doesn't write the phone's copy: the
+/// caller does.
+///
+/// The server, a second server (Claude Code and Claude Desktop) and the entry app all import.
+/// Each imported file is recorded in `inbox_imports` (name and text) in the same transaction, so
+/// whoever gets the write lock next skips it, even before it is deleted. The phone skips the
+/// files its copy lists there, too.
+pub fn import_inbox(db: &mut Db, layer: Option<String>) -> Result<Option<(usize, String)>> {
+    let Some(dir) = inbox_dir(db) else { return Ok(None) };
+    // Cheap check first, so an empty Inbox doesn't take the write lock every few seconds.
+    if inbox_files(&dir).is_empty() {
+        return Ok(None);
+    }
     db.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let files = inbox_files(&dir);
+    let mut imported = 0;
     let result = (|| -> Result<String> {
         let mut out = String::new();
         for file in &files {
             let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let done: Option<String> = db
+                .conn
+                .query_row("SELECT content FROM inbox_imports WHERE file = ?1", [&name], |r| r.get(0))
+                .optional()?;
+            if done.as_deref() == Some(text.as_str()) {
+                continue;
+            }
             let sent_layer = text
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("// layer:").map(|x| x.trim().to_lowercase()))
                 .filter(|l| !l.is_empty());
-            let layer = override_layer.clone().or(sent_layer).unwrap_or_else(|| "owned".into());
+            let layer = layer.clone().or(sent_layer).unwrap_or_else(|| "owned".into());
             let (cards, unknown) = resolve_entries(db, parse_list(&text))?;
-            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             writeln!(out, "\n{name} → {layer}:")?;
             for (card, qty) in merge_sections(&cards) {
                 let now = db.holdings_add(&card, &layer, qty)?;
                 writeln!(out, "+{qty} {card} (now {now})")?;
             }
             out.push_str(&unknown_report(db, &unknown)?);
+            db.conn.execute(
+                "INSERT OR REPLACE INTO inbox_imports (file, content, imported_at) VALUES (?1, ?2, datetime('now'))",
+                [&name, &text],
+            )?;
+            imported += 1;
         }
+        db.conn.execute_batch("COMMIT")?;
         Ok(out)
     })();
     let out = match result {
-        Ok(out) => {
-            db.conn.execute_batch("COMMIT")?;
-            out
-        }
+        Ok(out) => out,
         Err(e) => {
             db.conn.execute_batch("ROLLBACK").ok();
             return Err(e);
         }
     };
-    let done = dir.join("Imported");
-    std::fs::create_dir_all(&done)?;
+    // All of them are in the database now. One that can't be deleted is skipped next time.
     for file in &files {
-        let mut target = done.join(file.file_name().unwrap_or_default());
-        let mut n = 1;
-        while target.exists() {
-            target = done.join(format!("{}-{n}.txt", file.file_stem().unwrap_or_default().to_string_lossy()));
-            n += 1;
+        if let Err(e) = std::fs::remove_file(file) {
+            eprintln!("sorcery-mcp: {} imported but not deleted: {e}", file.display());
         }
-        std::fs::rename(file, &target)?;
     }
-    Ok(format!("Imported {} list(s) from the phone:{out}", files.len()))
+    Ok((imported > 0).then_some((imported, out)))
+}
+
+/// Imports the phone's scans every 20 seconds, on its own connection, for as long as the
+/// program runs: cards sent from the phone arrive without asking Claude. Does nothing without
+/// an iCloud folder.
+pub fn watch_inbox(path: PathBuf, export_path: Option<PathBuf>) {
+    if export_path.is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut db = match Db::open(&path) {
+            Ok(db) => db,
+            Err(e) => return eprintln!("sorcery-mcp: Inbox import off: {e:#}"),
+        };
+        db.export_path = export_path;
+        loop {
+            match import_inbox(&mut db, None) {
+                Ok(Some((n, out))) => {
+                    eprintln!("sorcery-mcp: imported {n} list(s) from the phone:{out}");
+                    export(&db);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("sorcery-mcp: Inbox import failed, trying again later: {e:#}"),
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    });
 }
 
 /// A failed copy must not fail the tool: the change itself is saved.
-fn export(db: &Db) {
+pub fn export(db: &Db) {
     if let Err(e) = db.export_snapshot() {
         eprintln!("sorcery-mcp: copy for the iPhone app not written: {e:#}");
     }
@@ -1417,16 +1472,48 @@ mod tests {
         assert!(out.contains("Wyvren Hatchling"), "{out}");
         // Without a layer line: owned.
         assert_eq!(db.holding("Blink", "owned").unwrap(), 1);
-        assert!(inbox.join("Imported/scan-1.txt").exists() && !inbox.join("scan-1.txt").exists());
+        assert!(!inbox.join("scan-1.txt").exists() && !inbox.join("scan-2.txt").exists());
         assert!(inbox.join("notes.md").exists());
         // The copy for the phone is rewritten.
         assert_eq!(Db::open(&dir.join("sorcery-collection.db")).unwrap().holding("Blink", "ordered").unwrap(), 2);
 
-        // 'layer' overrides; the same file name again doesn't overwrite the imported one.
+        // 'layer' overrides; a file name used again with other cards is a new list.
         std::fs::write(inbox.join("scan-1.txt"), "// layer: ordered\n1 Zap!\n").unwrap();
         run(&mut db, "import_phone_scans", json!({"layer": "promised"}));
         assert_eq!(db.holding("Zap!", "promised").unwrap(), 1);
-        assert!(inbox.join("Imported/scan-1-1.txt").exists());
+        assert!(!inbox.join("scan-1.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_program_finds_the_inbox_empty() {
+        let dir = std::env::temp_dir().join(format!("sorcery-mcp-inbox2-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Inbox")).unwrap();
+        let path = dir.join("sorcery.db");
+        let mut a = Db::open(&path).unwrap();
+        a.import_cards(&json!([{"name": "Blink", "engine": {"type": "Magic", "rarity": "Ordinary"}}])).unwrap();
+        a.export_path = Some(dir.join("sorcery-collection.db"));
+        let mut b = Db::open(&path).unwrap();
+        b.export_path = a.export_path.clone();
+        assert!(import_inbox(&mut a, None).unwrap().is_none());
+
+        std::fs::write(dir.join("Inbox/phone-1.txt"), "// layer: owned\n3 Blink\n").unwrap();
+        let (n, out) = import_inbox(&mut a, None).unwrap().unwrap();
+        assert_eq!(n, 1);
+        assert!(out.contains("+3 Blink (now 3)"), "{out}");
+        assert!(import_inbox(&mut b, None).unwrap().is_none());
+        assert_eq!(b.holding("Blink", "owned").unwrap(), 3);
+        assert!(!dir.join("Inbox/phone-1.txt").exists());
+        // The phone stops counting the file once its copy lists it.
+        let listed: i64 = b.conn.query_row("SELECT count(*) FROM inbox_imports WHERE file = 'phone-1.txt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(listed, 1);
+
+        // The other program read the Inbox just before the delete: the file is still there for
+        // it, but recorded, so it only deletes it.
+        std::fs::write(dir.join("Inbox/phone-1.txt"), "// layer: owned\n3 Blink\n").unwrap();
+        assert!(import_inbox(&mut b, None).unwrap().is_none());
+        assert_eq!(b.holding("Blink", "owned").unwrap(), 3);
+        assert!(!dir.join("Inbox/phone-1.txt").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

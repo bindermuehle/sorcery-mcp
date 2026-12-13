@@ -66,6 +66,14 @@ struct CheckView: View {
             }
         }
         .onAppear { model.startCamera() }
+        // Sent cards come back in the Mac's new copy, usually within a minute: check for it
+        // while the app is open (the task pauses in the background).
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20))
+                model.reloadIfChanged()
+            }
+        }
         .onChange(of: phase) { _, p in
             // Back in the app: the Mac may have changed the collection meanwhile.
             if p == .active { model.reloadCollection() }
@@ -78,7 +86,7 @@ struct CheckView: View {
             NavigationStack {
                 CollectionSettingsView(
                     config: model.config,
-                    localDescription: "sorcery-mcp's copy of your collection in iCloud Drive (folder Sorcery). Added cards go to its Inbox; on the Mac, Claude imports them."
+                    localDescription: "sorcery-mcp's copy of your collection in iCloud Drive (folder Sorcery). Added cards go to its Inbox; on the Mac, sorcery-mcp imports them."
                 ) { model.useConfig($0) }
                 .navigationTitle("Collection")
             }
@@ -278,7 +286,7 @@ struct SendView: View {
                 } footer: {
                     Text(message ?? (model.config.kind != .sorceryMCP
                         ? "Adds them to \(layer) in \(model.collectionTitle) right away."
-                        : "On the Mac, ask Claude to import your phone scans; it adds them to \(layer)."))
+                        : "The Mac adds them to \(layer) while Claude or sorcery-entry is open."))
                 }
             }
             .navigationTitle("Add to collection")

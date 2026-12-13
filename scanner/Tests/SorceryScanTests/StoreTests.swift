@@ -21,6 +21,17 @@ final class StoreTests: XCTestCase {
         return url
     }
 
+    /// The iPhone's list asks for every row's status at once, from several threads.
+    func testParallelReads() throws {
+        let url = try makeDB()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Store(path: url).addAll([("Blink", 2), ("Wyvern", 1)], layer: "owned")
+        let store = try Store(path: url, readOnly: true)
+        DispatchQueue.concurrentPerform(iterations: 200) { i in
+            XCTAssertEqual(try? store.status(i % 2 == 0 ? "Blink" : "Wyvern").holdings.count, 1)
+        }
+    }
+
     func testAddAllWritesEverythingToOneLayer() throws {
         let url = try makeDB()
         defer { try? FileManager.default.removeItem(at: url) }

@@ -16,8 +16,14 @@ final class SorceryDBCollection: CardCollection {
     private let cards: CardDatabase
     private let session: URLSession
     /// Copies per printing slug, from the last export.
-    private(set) var stock: [String: Int] = [:]
-    private(set) var asOf: Date?
+    var stock: [String: Int] { lock.withLock { _stock } }
+    var asOf: Date? { lock.withLock { _asOf } }
+    // The list asks for every row's status at once, from several threads: the export's data is
+    // read and written under the lock, and they share one download.
+    private let lock = NSLock()
+    private var _stock: [String: Int] = [:]
+    private var _asOf: Date?
+    private var download: Task<Void, Error>?
     /// The last export is kept on disk, so the apps also work offline.
     private let cacheURL: URL
 
@@ -30,8 +36,8 @@ final class SorceryDBCollection: CardCollection {
         self.session = session ?? URLSession(configuration: config)
         self.cacheURL = cacheURL ?? dataDirectory().appendingPathComponent("sorcery-db-export.csv")
         if let text = try? String(contentsOf: self.cacheURL, encoding: .utf8) {
-            stock = Self.stock(fromCSV: text)
-            asOf = (try? self.cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            _stock = Self.stock(fromCSV: text)
+            _asOf = (try? self.cacheURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         }
     }
 
@@ -45,8 +51,20 @@ final class SorceryDBCollection: CardCollection {
         StoreError(description: "\(base.host ?? "sorcery-db") not reachable (VPN on?): \(error.localizedDescription)")
     }
 
-    /// Downloads the collection again. On failure the last export stays in use.
+    /// Downloads the collection again. On failure the last export stays in use. Calls while a
+    /// download runs wait for that one.
     func refresh() async throws {
+        let task = lock.withLock {
+            if let running = download { return running }
+            let started = Task { try await self.downloadExport() }
+            download = started
+            return started
+        }
+        defer { lock.withLock { if download == task { download = nil } } }
+        try await task.value
+    }
+
+    private func downloadExport() async throws {
         let data: Data, response: URLResponse
         do {
             (data, response) = try await session.data(from: base.appendingPathComponent("api/export"))
@@ -57,11 +75,10 @@ final class SorceryDBCollection: CardCollection {
         guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8), text.hasPrefix("set,") else {
             throw StoreError(description: "sorcery-db's export answered \(code), not with the expected CSV")
         }
-        // The apps read the stock on the main thread for every scan.
-        let fresh = Self.stock(fromCSV: text)
-        await MainActor.run {
-            stock = fresh
-            asOf = Date()
+        let parsed = Self.stock(fromCSV: text)
+        lock.withLock {
+            _stock = parsed
+            _asOf = Date()
         }
         try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? text.write(to: cacheURL, atomically: true, encoding: .utf8)
@@ -70,6 +87,7 @@ final class SorceryDBCollection: CardCollection {
     func status(_ card: String) async throws -> CardStatus? {
         guard let info = cards.card(named: card) else { return nil }
         if asOf == nil { try await refresh() }
+        let stock = self.stock
         var perFinish: [String: Int] = [:]
         for p in info.printings {
             if let n = stock[p.slug], n > 0 { perFinish[p.finish, default: 0] += n }

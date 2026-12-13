@@ -114,6 +114,17 @@ final class SorceryDBTests: XCTestCase {
         XCTAssertNotNil(offline.asOf)
     }
 
+    /// The iPhone's list asks for every row's status at once, before the first download is done.
+    func testParallelStatusBeforeTheFirstDownload() async throws {
+        FakeServer.routes["GET /api/export"] = (200, Self.export)
+        let db = self.db!
+        try await withThrowingTaskGroup(of: Int?.self) { group in
+            for _ in 0..<50 { group.addTask { try await db.status("Blink")?.holdings.count } }
+            for try await n in group { XCTAssertEqual(n, 2) }
+        }
+        XCTAssertEqual(FakeServer.received.count, 1)
+    }
+
     func testAddBooksTheDefaultPrintings() async throws {
         FakeServer.routes["POST /api/bestand"] = (200, "{}")
         FakeServer.routes["GET /api/export"] = (200, Self.export)

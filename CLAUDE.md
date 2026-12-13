@@ -103,7 +103,7 @@ All card-name inputs go through `Db::resolve`: case-insensitive exact match, the
 | `list_value` | `name` | Value of a whole list |
 | `list_delete` | `name` | Delete a list |
 | `deck_delta` | `name`, `layers?`, `minus_lists?` | See Delta |
-| `import_phone_scans` | `layer?` | Add the lists the iPhone app sent (`Sorcery/Inbox/*.txt`, "N Name" lines, `// layer: x`) and move them to `Inbox/Imported` after the commit |
+| `import_phone_scans` | `layer?` | Add the lists the iPhone app sent (`Sorcery/Inbox/*.txt`, "N Name" lines, `// layer: x`) and delete them after the commit. Each imported file's name and text go into `inbox_imports` in the same transaction, so a second importer skips it. `tools::import_inbox` also runs every 20 s in a thread of the server (`watch_inbox`) and in sorcery-entry's loop. The phone adds the lists still in the Inbox to its copy's holdings, in their layer, skipping files its copy lists there (`Inbox.waitingCards`) |
 | `cardmarket_wants` | `name`, `missing_only?` (default true), `layers?`, `minus_lists?` | The delta (or whole list) as `N Name` lines with Cardmarket's names, in blocks of at most 150 lines; cards Cardmarket doesn't sell listed separately |
 
 ## Test data
