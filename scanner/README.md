@@ -34,6 +34,15 @@ open "Sorcery Scanner.app"
 
 `build-app.sh` builds for your Mac; `./build-app.sh --universal` builds for Apple Silicon and Intel. An app you build yourself is not blocked by macOS.
 
+For a release that opens on other Macs without a warning, sign it with an Apple Developer account's Developer ID certificate and let Apple notarize it:
+
+```
+xcrun notarytool store-credentials sorcery   # once: Apple ID, team ID, app-specific password
+SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" NOTARY_PROFILE=sorcery ./build-app.sh --universal
+```
+
+This writes `Sorcery-Scanner.zip` for the GitHub release, with the bundle identifier `io.github.bindermuehle.sorceryscanner` (`BUNDLE_ID=…` for another).
+
 Nothing has to be downloaded: the fingerprints of all cards and the official card database (`index/cards.json`: official slugs, type, rarity, printings) are in `index/` and go into the app.
 
 ## First start
@@ -77,7 +86,7 @@ Install on your own iPhone (a free Apple ID is enough; the app then runs for 7 d
 
 1. Open `scanner/iOS/SorceryCheck.xcodeproj` in Xcode.
 2. Xcode → Settings → Accounts: sign in with your Apple ID.
-3. Create `scanner/iOS/Signing.local.xcconfig` with your Apple team and a bundle identifier of your own (a bundle identifier belongs to the first team that registers it, so the default one is taken):
+3. Create `scanner/iOS/Signing.local.xcconfig` with your Apple team and a bundle identifier of your own (the default, `io.github.bindermuehle.sorcerycheck`, belongs to the team that publishes the app on TestFlight):
    ```
    DEVELOPMENT_TEAM = ABCDE12345
    PRODUCT_BUNDLE_IDENTIFIER = com.yourname.sorcery-check

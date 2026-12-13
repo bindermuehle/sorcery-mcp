@@ -1,6 +1,6 @@
-// Signing for Sorcery Check. Each developer signs with their own Apple team, and a bundle
-// identifier belongs to the first team that registers it. So don't change these here: create
-// Signing.local.xcconfig next to this file (git ignores it) with your own, for example:
+// Signing for Sorcery Check. The bundle identifier is the released app's (TestFlight); it
+// belongs to the team that publishes it. To build with another team, don't change these here:
+// create Signing.local.xcconfig next to this file (git ignores it) with your own, for example:
 //
 //   DEVELOPMENT_TEAM = ABCDE12345
 //   PRODUCT_BUNDLE_IDENTIFIER = com.example.sorcery-check
@@ -8,6 +8,6 @@
 // Your team ID is in Xcode → Settings → Accounts, or at developer.apple.com → Membership.
 
 DEVELOPMENT_TEAM =
-PRODUCT_BUNDLE_IDENTIFIER = io.github.bindermuehle.sorcery-check
+PRODUCT_BUNDLE_IDENTIFIER = io.github.bindermuehle.sorcerycheck
 
 #include? "Signing.local.xcconfig"

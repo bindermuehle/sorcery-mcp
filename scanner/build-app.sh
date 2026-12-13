@@ -4,6 +4,13 @@
 # (Continuity Camera) only to apps with NSCameraUseContinuityCameraDeviceType.
 #   ./build-app.sh              for this Mac
 #   ./build-app.sh --universal  for Apple Silicon and Intel, e.g. for a release
+# Signed for other Macs (an Apple Developer account's "Developer ID Application" certificate):
+#   SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" ./build-app.sh --universal
+# and notarized by Apple, so macOS opens it without a warning, with a profile stored once by
+# `xcrun notarytool store-credentials <profile>`:
+#   SIGN_IDENTITY="…" NOTARY_PROFILE=<profile> ./build-app.sh --universal
+# Both write Sorcery-Scanner.zip for the release. A signed app gets the release bundle
+# identifier, io.github.bindermuehle.sorceryscanner; BUNDLE_ID sets another.
 set -euo pipefail
 cd "$(dirname "$0")"
 flags=(-c release)
@@ -12,6 +19,13 @@ swift build "${flags[@]}"
 # The output folder differs between toolchains and for universal builds: ask swift.
 binary="$(swift build "${flags[@]}" --show-bin-path)/SorceryScan"
 app="Sorcery Scanner.app"
+# Local builds keep their own identifier, so macOS keeps their camera permission apart from
+# the released app's.
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+    bundle_id="${BUNDLE_ID:-io.github.bindermuehle.sorceryscanner}"
+else
+    bundle_id="${BUNDLE_ID:-local.sorcery-mcp.scanner}"
+fi
 rm -rf "./$app"
 mkdir -p "./$app/Contents/MacOS"
 cp "$binary" "./$app/Contents/MacOS/sorcery-scan"
@@ -33,7 +47,7 @@ cat > "./$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>sorcery-scan</string>
-    <key>CFBundleIdentifier</key><string>local.sorcery-mcp.scanner</string>
+    <key>CFBundleIdentifier</key><string>$bundle_id</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleName</key><string>Sorcery Scanner</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -49,6 +63,25 @@ cat > "./$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Ad-hoc signature: enough to run locally and to get a camera permission prompt.
-codesign --force --sign - "./$app"
-echo "Built $(pwd)/$app"
+zip="Sorcery-Scanner.zip"
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+    # Ad-hoc signature: enough to run locally and to get a camera permission prompt.
+    codesign --force --sign - "./$app"
+    echo "Built $(pwd)/$app"
+    exit 0
+fi
+# Hardened runtime and a secure timestamp: notarization requires both.
+codesign --force --options runtime --timestamp --entitlements SorceryScanner.entitlements \
+    --sign "$SIGN_IDENTITY" "./$app"
+codesign --verify --strict --verbose=1 "./$app"
+rm -f "$zip"
+ditto -c -k --keepParent "./$app" "$zip"
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+    xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    # The ticket goes into the app, so it opens offline too; then zip it again.
+    xcrun stapler staple "./$app"
+    rm -f "$zip"
+    ditto -c -k --keepParent "./$app" "$zip"
+    spctl --assess --type execute --verbose "./$app"
+fi
+echo "Built $(pwd)/$app and $(pwd)/$zip"
