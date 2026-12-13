@@ -77,7 +77,16 @@ Install on your own iPhone (a free Apple ID is enough; the app then runs for 7 d
 
 1. Open `scanner/iOS/SorceryCheck.xcodeproj` in Xcode.
 2. Xcode → Settings → Accounts: sign in with your Apple ID.
-3. Select the SorceryCheck target → Signing & Capabilities → Team: your Personal Team. If Xcode says the bundle identifier is taken, change it to something unique, e.g. `com.yourname.sorcery-check`.
+3. Create `scanner/iOS/Signing.local.xcconfig` with your Apple team and a bundle identifier of your own (a bundle identifier belongs to the first team that registers it, so the default one is taken):
+   ```
+   DEVELOPMENT_TEAM = ABCDE12345
+   PRODUCT_BUNDLE_IDENTIFIER = com.yourname.sorcery-check
+   ```
+   Your team ID is the `OU` in this command's output (after you have run any app from Xcode once; a paid account also shows it at developer.apple.com → Membership):
+   ```
+   security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject
+   ```
+   Git ignores this file, so the project stays unchanged. Don't set the team in Signing & Capabilities instead: Xcode would write it into the project.
 4. Connect the iPhone by cable once and allow developer mode: Settings → Privacy & Security → Developer Mode (it appears after the first connection), then restart the phone.
 5. Choose the iPhone as run destination and press Run (⌘R). The first time, trust the developer on the phone: Settings → General → VPN & Device Management.
 
