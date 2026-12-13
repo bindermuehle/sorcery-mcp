@@ -4,6 +4,10 @@
 // Both use official printing slugs; the card database (CardDatabase) maps them to cards and picks
 // the printing to book. sorcery-db's decks and wants aren't available this way, so the status
 // says how many copies there are and whether that is a playset, not which deck needs the card.
+// sorcery-db puts copies above the deck limit onto its trade list when booking (per finish over
+// all sets); tradeCopies says that in advance, so cards can be sorted into two piles while
+// scanning. Decks marked "keep together" raise that limit in sorcery-db; the export doesn't say
+// so, and the message after adding names the cards where sorcery-db decided differently.
 
 import Foundation
 
@@ -53,8 +57,12 @@ final class SorceryDBCollection: CardCollection {
         guard (200..<300).contains(code), let text = String(data: data, encoding: .utf8), text.hasPrefix("set,") else {
             throw StoreError(description: "sorcery-db's export answered \(code), not with the expected CSV")
         }
-        stock = Self.stock(fromCSV: text)
-        asOf = Date()
+        // The apps read the stock on the main thread for every scan.
+        let fresh = Self.stock(fromCSV: text)
+        await MainActor.run {
+            stock = fresh
+            asOf = Date()
+        }
         try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? text.write(to: cacheURL, atomically: true, encoding: .utf8)
     }
@@ -70,17 +78,31 @@ final class SorceryDBCollection: CardCollection {
         return CardStatus(card: info.name, holdings: holdings, limit: info.limit, needs: [], price: nil)
     }
 
+    /// Same rule as sorcery-db's booking: copies of the card in the finish of the printing it
+    /// books, against `CardInfo.tradeKeep`.
+    func tradeCopies(_ card: String, foil: Bool, scanned: Int) -> Int? {
+        guard asOf != nil, let info = cards.card(named: card), let p = info.defaultPrinting(foil: foil) else { return nil }
+        guard let keep = info.tradeKeep else { return 0 }
+        let have = info.printings.filter { $0.finish == p.finish }.reduce(0) { $0 + (stock[$1.slug] ?? 0) }
+        return max(0, have + scanned - keep) - max(0, have - keep)
+    }
+
     /// One booking per card; sorcery-db's API has no booking of a whole list. If one fails, the
-    /// error says which cards were booked before it.
+    /// error says which cards were booked before it. The message says how many copies went onto
+    /// the trade list and names cards where that differs from what tradeCopies said.
     func add(_ scanned: [ScannedCard], layer: String) async throws -> String {
-        var plan: [(card: String, printing: String, qty: Int)] = []
+        var plan: [(card: String, printing: String, qty: Int, expectedTrade: Int?)] = []
         for s in scanned {
             guard let info = cards.card(named: s.card), let p = info.defaultPrinting(foil: s.foil) else {
                 throw StoreError(description: "\(s.card) is not in the card database; nothing was booked.")
             }
-            plan.append((s.foil ? "\(info.name) (Foil)" : info.name, p.slug, s.qty))
+            plan.append((s.foil ? "\(info.name) (Foil)" : info.name, p.slug, s.qty,
+                         tradeCopies(s.card, foil: s.foil, scanned: s.qty)))
         }
         var booked: [String] = []
+        // From sorcery-db's answers: copies that went onto the trade list, nil if it didn't say.
+        var traded: Int? = 0
+        var differing: [String] = []
         for item in plan {
             var request = URLRequest(url: base.appendingPathComponent("api/bestand"))
             request.httpMethod = "POST"
@@ -99,11 +121,29 @@ final class SorceryDBCollection: CardCollection {
                 throw StoreError(description: "sorcery-db refused \(item.card) (\(code): \(body)). \(note)")
             }
             booked.append("\(item.qty) \(item.card)")
+            let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if let trade = answer?["trade"] as? Int {
+                traded? += trade
+                if let expected = item.expectedTrade, expected != trade {
+                    differing.append("\(item.card) \(trade) instead of \(expected)")
+                }
+            } else {
+                traded = nil
+            }
         }
         try? await refresh()
         let total = plan.reduce(0) { $0 + $1.qty }
         let foils = scanned.filter(\.foil).reduce(0) { $0 + $1.qty }
-        return "Added \(total) cards to sorcery-db" + (foils > 0 ? " (\(foils) foil)." : ".")
+        var message = "Added \(total) cards to sorcery-db" + (foils > 0 ? " (\(foils) foil)" : "")
+        if let traded {
+            message += ": \(total - traded) collection, \(traded) trade."
+        } else {
+            message += "."
+        }
+        if !differing.isEmpty {
+            message += " Trade list not as the piles said: \(differing.joined(separator: ", "))."
+        }
+        return message
     }
 
     /// Copies per printing slug from the export. Fields may be quoted ("…", with "" for a quote).

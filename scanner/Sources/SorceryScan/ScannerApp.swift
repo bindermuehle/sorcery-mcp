@@ -7,6 +7,14 @@ import AVFoundation
 import CoreImage
 import SwiftUI
 
+/// The pile a scanned copy goes to, shown big over the camera for a moment.
+struct PileSign: Equatable {
+    let id = UUID()
+    let card: String
+    let foil: Bool
+    let trade: Bool
+}
+
 
 final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var devices: [AVCaptureDevice] = []
@@ -35,6 +43,10 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     private(set) var collection: CardCollection?
     var hasLibrary: Bool { collection != nil }
     var collectionTitle: String { collection?.title ?? "none" }
+    /// When the collection's local copy was loaded (sorcery-db's export); nil when asked live.
+    @Published var asOf: Date?
+    /// The pile of the copy scanned last, while it is shown.
+    @Published var sign: PileSign?
 
     var total: Int { list.total }
 
@@ -155,7 +167,88 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         lastCard = card
         lastFoil = foilMode
         status = "+1 \(card)\(foilMode ? " (Foil)" : "")"
-        NSSound(named: "Tink")?.play()
+        announce(card, foil: foilMode)
+    }
+
+    // MARK: piles
+
+    /// The collection keeps a trade list (sorcery-db): each copy goes to the collection or the
+    /// trade pile, the last copies of a card to trade.
+    func split(_ entry: ScannedCard) -> (collection: Int, trade: Int)? {
+        collection?.tradeCopies(entry.card, foil: entry.foil, scanned: entry.qty).map { (entry.qty - $0, $0) }
+    }
+
+    /// The whole list's piles; nil without a trade list.
+    var piles: (collection: Int, trade: Int)? {
+        let splits = scanned.compactMap(split)
+        guard !splits.isEmpty else { return nil }
+        return (splits.reduce(0) { $0 + $1.collection }, splits.reduce(0) { $0 + $1.trade })
+    }
+
+    /// A copy was added: say which pile it goes to, on the screen and by sound, so the cards can
+    /// be sorted without looking. The first scan of a new list loads sorcery-db's export again
+    /// if it is older than two minutes, as cards may have been booked elsewhere meanwhile.
+    private func announce(_ card: String, foil: Bool) {
+        let copy = qty(card, foil: foil)
+        guard let collection, let asOf, total == 1, Date().timeIntervalSince(asOf) > 120 else {
+            showPile(card, foil: foil, copy: copy)
+            return
+        }
+        status = "Loading \(collection.title)…"
+        Task { @MainActor in
+            do {
+                try await collection.refresh()
+                status = "+1 \(card)\(foil ? " (Foil)" : "")"
+            } catch {
+                status = "Using the copy from \(asOf.formatted(date: .omitted, time: .shortened)): \(error)"
+            }
+            self.asOf = collection.asOf
+            showPile(card, foil: foil, copy: copy)
+        }
+    }
+
+    private func showPile(_ card: String, foil: Bool, copy: Int) {
+        guard let trade = collection?.isTrade(card, foil: foil, copy: copy) else {
+            sign = nil
+            NSSound(named: "Tink")?.play()
+            return
+        }
+        let shown = PileSign(card: card, foil: foil, trade: trade)
+        sign = shown
+        NSSound(named: trade ? "Submarine" : "Tink")?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if self?.sign?.id == shown.id { self?.sign = nil }
+        }
+    }
+
+    /// Which pile the `copy`-th copy, about to be taken off the list, lies on; "" without a trade list.
+    private func pileOf(_ card: String, foil: Bool, copy: Int) -> String {
+        guard let trade = collection?.isTrade(card, foil: foil, copy: copy) else { return "" }
+        return trade ? ", take it from the trade pile" : ", take it from the collection pile"
+    }
+
+    /// The −/+ buttons in the list: one copy less or more of that line.
+    func bump(_ entry: ScannedCard, by delta: Int) {
+        let before = qty(entry.card, foil: entry.foil)
+        let note = delta < 0 ? pileOf(entry.card, foil: entry.foil, copy: before) : ""
+        adjust(entry.card, by: delta, foil: entry.foil)
+        status = "\(entry.card)\(entry.foil ? " (Foil)" : ""): \(qty(entry.card, foil: entry.foil)) in the list\(note)"
+        if delta > 0 { announce(entry.card, foil: entry.foil) }
+    }
+
+    /// Loads the collection's local copy again (sorcery-db's export).
+    func refreshCollection() {
+        guard let collection else { return }
+        status = "Loading \(collection.title)…"
+        Task { @MainActor in
+            do {
+                try await collection.refresh()
+                status = "Loaded \(collection.title)"
+            } catch {
+                status = "\(error)"
+            }
+            asOf = collection.asOf
+        }
     }
 
     func qty(_ card: String, foil: Bool = false) -> Int { list.qty(card, foil: foil) }
@@ -171,8 +264,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
     /// ↑ / ↓: another copy of the last scanned card, or one less.
     func bumpLast(_ delta: Int) {
         guard let card = lastCard else { return }
-        adjust(card, by: delta, foil: lastFoil)
-        status = "\(card)\(lastFoil ? " (Foil)" : ""): \(qty(card, foil: lastFoil)) in the list"
+        bump(ScannedCard(card: card, qty: qty(card, foil: lastFoil), foil: lastFoil), by: delta)
     }
 
     /// F: the last scanned copy is foil after all (or normal after all).
@@ -183,6 +275,9 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         undoStack.append(.finish(card: card, fromFoil: lastFoil))
         lastFoil.toggle()
         status = "\(card): one copy is \(lastFoil ? "foil" : "normal")"
+        // Normal and foil copies have their own limit: the pile may change.
+        let copy = qty(card, foil: lastFoil)
+        if collection?.isTrade(card, foil: lastFoil, copy: copy) != nil { showPile(card, foil: lastFoil, copy: copy) }
     }
 
     /// The whole line switches between normal and foil.
@@ -191,6 +286,9 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         list.switchFinish(entry.card, from: entry.foil)
         list.save()
         if entry.card == lastCard && entry.foil == lastFoil { lastFoil.toggle() }
+        let moved = ScannedCard(card: entry.card, qty: qty(entry.card, foil: !entry.foil), foil: !entry.foil)
+        status = "\(moved.card) is \(moved.foil ? "foil" : "normal")"
+        if let s = split(moved) { status += ": \(s.collection) collection, \(s.trade) trade" }
     }
 
     private func change(_ card: String, by delta: Int, foil: Bool = false) {
@@ -214,8 +312,9 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         // otherwise undoing a double count would put it straight back.
         switch last {
         case .count(let card, let foil, let delta):
+            let note = delta > 0 ? pileOf(card, foil: foil, copy: qty(card, foil: foil)) : ""
             change(card, by: -delta, foil: foil)
-            status = "undo: \(card)\(foil ? " (Foil)" : "") now \(qty(card, foil: foil))"
+            status = "undo: \(card)\(foil ? " (Foil)" : "") now \(qty(card, foil: foil))\(note)"
         case .finish(let card, let fromFoil):
             list.switchFinish(card, from: !fromFoil, count: 1)
             list.save()
@@ -237,6 +336,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
         collection = config.kind == .sorceryMCP ? store.map(LibraryCollection.init(store:)) : config.remoteCollection()
         layers = ["owned"]
         layer = "owned"
+        asOf = collection?.asOf
         guard let collection else { return }
         Task { @MainActor in
             do {
@@ -246,6 +346,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             } catch {
                 status = "\(error)"
             }
+            asOf = collection.asOf
         }
     }
 
@@ -262,6 +363,7 @@ final class ScanModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSampl
             } catch {
                 status = "Not added: \(error)"
             }
+            asOf = collection.asOf
         }
     }
 
@@ -332,6 +434,9 @@ struct ScannerView: View {
         HStack(spacing: 0) {
             CameraPreview(session: model.session, quad: model.quad, recognized: model.result?.card != nil)
                 .frame(minWidth: 560, minHeight: 420)
+                .overlay(alignment: .top) {
+                    if let sign = model.sign { pileSign(sign).padding(.top, 24) }
+                }
             Divider()
             side.frame(width: 330).padding(12)
         }
@@ -352,6 +457,13 @@ struct ScannerView: View {
                 Text("Collection: \(model.collectionTitle)").font(.caption)
                 Spacer()
                 Button("Change…") { model.showingSettings = true }.font(.caption)
+            }
+            if let asOf = model.asOf {
+                HStack {
+                    Text("As of \(asOf.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") { model.refreshCollection() }.font(.caption)
+                }
             }
             Divider()
             current
@@ -385,17 +497,29 @@ struct ScannerView: View {
             Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Divider()
             Text("Scanned: \(model.total) cards, \(model.scanned.count) different").font(.headline)
+            if let piles = model.piles {
+                HStack(spacing: 12) {
+                    Text("Collection \(piles.collection)").foregroundStyle(.green)
+                    Text("Trade \(piles.trade)").foregroundStyle(.orange)
+                }
+                .font(.subheadline.bold())
+            }
             List {
                 // Newest first, so the last scan is always visible.
                 ForEach(model.scanned.reversed()) { c in
                     HStack {
                         Text("\(c.qty)").monospacedDigit().frame(width: 26, alignment: .trailing)
-                        Text(c.card)
-                        if c.foil { Text("✦ Foil").font(.caption).foregroundStyle(.purple) }
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack {
+                                Text(c.card)
+                                if c.foil { Text("✦ Foil").font(.caption).foregroundStyle(.purple) }
+                            }
+                            if let s = model.split(c) { splitText(s).font(.caption2) }
+                        }
                         Spacer()
                         Button(c.foil ? "Normal" : "Foil") { model.toggleFoil(c) }.buttonStyle(.borderless).font(.caption)
-                        Button("−") { model.adjust(c.card, by: -1, foil: c.foil) }.buttonStyle(.borderless)
-                        Button("+") { model.adjust(c.card, by: 1, foil: c.foil) }.buttonStyle(.borderless)
+                        Button("−") { model.bump(c, by: -1) }.buttonStyle(.borderless)
+                        Button("+") { model.bump(c, by: 1) }.buttonStyle(.borderless)
                     }
                 }
             }
@@ -426,6 +550,27 @@ struct ScannerView: View {
         .confirmationDialog("Clear the scanned list?", isPresented: $model.confirmClear) {
             Button("Clear \(model.total) cards", role: .destructive) { model.clear() }
         }
+    }
+
+    /// "1 collection · 2 trade", leaving out a pile without copies.
+    func splitText(_ s: (collection: Int, trade: Int)) -> Text {
+        let keep = Text("\(s.collection) collection").foregroundColor(.green)
+        let trade = Text("\(s.trade) trade").foregroundColor(.orange)
+        if s.trade == 0 { return keep }
+        if s.collection == 0 { return trade }
+        return keep + Text(" · ").foregroundColor(.secondary) + trade
+    }
+
+    func pileSign(_ sign: PileSign) -> some View {
+        VStack(spacing: 2) {
+            Text(sign.trade ? "TRADE" : "COLLECTION").font(.system(size: 44, weight: .heavy))
+            Text("\(sign.card)\(sign.foil ? " ✦ Foil" : "")").font(.title3.weight(.semibold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 12)
+        .background((sign.trade ? Color.orange : Color.green).opacity(0.9), in: RoundedRectangle(cornerRadius: 16))
+        .shadow(radius: 8)
     }
 
     @ViewBuilder var current: some View {

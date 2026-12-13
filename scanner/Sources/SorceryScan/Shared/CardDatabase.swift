@@ -33,6 +33,15 @@ struct CardInfo: Codable, Equatable {
         category == "Token" ? nil : copyLimit(type: category == "Avatar" ? "Avatar" : type, rarity: rarity ?? "")
     }
 
+    /// Copies per finish sorcery-db keeps before further ones go onto its trade list, as its
+    /// `behalten`: tokens never go there, an Avatar after 1, else by rarity and 4 without one.
+    /// Differs from `limit` for cards without rarity. nil: no limit.
+    var tradeKeep: Int? {
+        if category == "Token" { return nil }
+        if category == "Avatar" { return 1 }
+        return ["Ordinary": 4, "Exceptional": 3, "Elite": 2, "Unique": 1][rarity ?? ""] ?? 4
+    }
+
     /// The printing a collection books when only the card is known: the newest booster printing
     /// in the finish (the last one by set code), as sorcery-db's quick entry does without a set.
     func defaultPrinting(foil: Bool) -> PrintingInfo? {
