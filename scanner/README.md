@@ -15,13 +15,7 @@ It works best with an iPhone as the camera (Continuity Camera). The Mac's built-
 
 Download `Sorcery-Scanner.zip` from the [latest release](https://github.com/bindermuehle/sorcery-mcp/releases/latest), unzip it, and move `Sorcery Scanner.app` wherever you like.
 
-The app is not signed with an Apple Developer ID, so macOS blocks it the first time ("Apple could not verify …"). Either:
-
-- open it once, then go to System Settings → Privacy & Security and click "Open Anyway", or
-- run this once in Terminal, in the folder with the app:
-  ```
-  xattr -dr com.apple.quarantine "Sorcery Scanner.app"
-  ```
+The app is signed with a Developer ID and notarized by Apple, so macOS opens it without a warning (from 0.4.1 on; older releases are blocked the first time: open the app once, then click "Open Anyway" in System Settings → Privacy & Security).
 
 ### Option 2: build from source
 
